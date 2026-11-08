@@ -416,6 +416,7 @@ a.stat.ring-tile { align-items: center; text-align: center; gap: 6px; }
 @media print { .ring { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
 /* тест для учеников */
 .take { max-width: 760px; margin: 24px auto; }
+.take [hidden] { display: none !important; }
 .take fieldset { border: 1px solid var(--line); }
 .take .choice { display: block; padding: 6px 0; }
 .take textarea, .take input[name^="a"] { width: 100%; }

@@ -17,7 +17,8 @@
   <form class="no-copy" method="post" id="testForm">
     {% if left is not none %}<div class="timer banner warn" id="timer" data-left="{{ left }}">{{ _('Осталось времени') }}: <b id="timerLeft"></b></div>{% endif %}
     {% for q in questions %}
-    <fieldset class="card">
+    <fieldset class="card q-step" data-n="{{ q.n }}">
+      <p class="muted small">{{ _('Вопрос %(i)s из %(n)s')|format(i=done_n + loop.index, n=total_n) }}</p>
       <legend><b>{{ loop.index }}. {{ q.q }}</b></legend>
       {% set n = q.n %}
       {% if q.kind == 'choice' and q.options %}
@@ -29,7 +30,8 @@
       {% endif %}
     </fieldset>
     {% endfor %}
-    <button class="btn primary big">{{ _('Отправить ответы') }}</button>
+    <button type="button" class="btn primary big" id="next" hidden>{{ _('Далее') }}</button>
+    <button class="btn primary big" id="send">{{ _('Отправить ответы') }}</button>
   </form>
   <script>
   (() => {
@@ -46,6 +48,24 @@
     }
     document.addEventListener('contextmenu', e => e.preventDefault())
     document.addEventListener('dragstart', e => e.preventDefault())
+    // по одному вопросу, как на уроке: назад не вернуться; без JS видны все вопросы сразу
+    const steps = [...document.querySelectorAll('.q-step')], next = document.getElementById('next'),
+          send = document.getElementById('send')
+    let at = 0
+    const show = () => {
+      steps.forEach((f, i) => { f.hidden = i !== at })
+      next.hidden = at >= steps.length - 1
+      send.hidden = !next.hidden
+      steps[at]?.querySelector('input, textarea')?.focus()
+    }
+    next.addEventListener('click', async () => {  // ответ сразу на сервер: после выхода тест продолжится с этого места
+      const n = Number(steps[at].dataset.n), field = document.getElementById('testForm').elements['a' + n]
+      next.disabled = true
+      await fetch(location.pathname + '/next', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                  body: JSON.stringify({n, value: field ? field.value : ''})}).catch(() => {})
+      next.disabled = false; at++; show()
+    })
+    if (steps.length) show()
     const timer = document.getElementById('timer')
     if (timer) {  // время вышло: ответы уходят сами, без вопроса «Отправить?»
       const end = Date.now() + Number(timer.dataset.left) * 1000, out = document.getElementById('timerLeft')

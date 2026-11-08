@@ -759,6 +759,25 @@ timed_page = tk.get(turl).text
 con = A.connect(); con.execute("UPDATE attempts SET started_at=started_at-200 WHERE test_id=?", (tq,)); con.commit(); con.close()
 tk.post(turl, data={"a0": "b"})
 late_row = c.get(f"/api/tests/{tq}", headers=H).json["attempts"][0]
+ok("тест: вопросы по одному, кнопка «Далее»", timed_page.count('class="card q-step"') == 1 and 'id="next"' in timed_page)
+# по одному вопросу: ответ сохраняется сразу, после перезагрузки продолжается с того же места, назад нельзя
+con = A.connect()
+con.execute("INSERT INTO tests(teacher_id,code,title,questions,minutes,created_at) VALUES(1,'step1','T',?,0,1)",
+            (_json.dumps([{"q": f"q{i}", "kind": "short", "options": [], "answer": "b"} for i in range(3)]),))
+con.commit(); con.close()
+sk = A.app.test_client(); surl = sk.post("/t/step1", data={"student": "Крок"}).headers["Location"]
+sord = _json.loads(A.connect().execute("SELECT orders FROM attempts WHERE student IS NOT NULL ORDER BY id DESC").fetchone()[0])["q"]
+first = sk.post(surl + "/next", json={"n": sord[0], "value": "b"})
+again = sk.post(surl + "/next", json={"n": sord[0], "value": "змінив"})
+skip = sk.post(surl + "/next", json={"n": sord[2], "value": "x"})
+resumed = sk.get(surl).text
+ok("тест: ответ сохраняется по «Далее», назад и через вопрос нельзя", first.status_code == 200 and again.status_code == 409
+   and skip.status_code == 409, (first.status_code, again.status_code, skip.status_code))
+ok("тест: после выхода продолжается со второго вопроса", resumed.count('class="card q-step"') == 2 and "2 з 3" in resumed
+   and f'name="a{sord[0]}"' not in resumed, resumed.count('q-step'))
+sk.post(surl, data={f"a{sord[0]}": "підробка", f"a{sord[1]}": "b", f"a{sord[2]}": "c"})
+sans = _json.loads(A.connect().execute("SELECT answers FROM attempts ORDER BY id DESC").fetchone()[0])
+ok("тест: пройденный ответ форма не подменяет", sans[sord[0]] == "b" and sans[sord[1]] == "b" and sans[sord[2]] == "c", sans)
 ok("тест: таймер на странице, сдача после лимита помечена", 'data-left="' in timed_page and late_row["late"], late_row["late"])
 # резервная копия: зашифрованная копия базы, владельцу скачивается, остальным нет
 _bdir = tempfile.mkdtemp()

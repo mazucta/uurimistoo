@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS attempts(
   student TEXT NOT NULL, answers TEXT NOT NULL DEFAULT '', score INTEGER, total INTEGER NOT NULL DEFAULT 0,
   away_count INTEGER NOT NULL DEFAULT 0, away_seconds REAL NOT NULL DEFAULT 0, away_since REAL,
   copy_tries INTEGER NOT NULL DEFAULT 0, started_at REAL NOT NULL, finished_at REAL,
-  orders TEXT NOT NULL DEFAULT '', marks TEXT NOT NULL DEFAULT '{}');
+  orders TEXT NOT NULL DEFAULT '', marks TEXT NOT NULL DEFAULT '{}', step INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS canva_states(
   state TEXT PRIMARY KEY, user_id INTEGER NOT NULL, verifier TEXT NOT NULL, next TEXT NOT NULL, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS findings(
@@ -180,7 +180,8 @@ with connect() as _c:
         _add('uploads', 'pages', 'INTEGER NOT NULL DEFAULT 0')
     # тесты, 2026-10-29: время на тест, порядок вопросов у ученика, отметки учителя
     for _t, _col, _type in (("tests", "minutes", "INTEGER NOT NULL DEFAULT 0"), ("attempts", "orders", "TEXT NOT NULL DEFAULT ''"),
-                            ("attempts", "marks", "TEXT NOT NULL DEFAULT '{}'")):
+                            ("attempts", "marks", "TEXT NOT NULL DEFAULT '{}'"),
+                            ("attempts", "step", "INTEGER NOT NULL DEFAULT 0")):  # 2026-11-09: вопрос, на котором ученик
         if _col not in {r[1] for r in _c.execute(f"PRAGMA table_info({_t})")}:
             _add(_t, _col, _type)
     # revise: просьба учителя переделать материал, prev_content: версия до неё, чтобы вернуть как было
@@ -2915,8 +2916,29 @@ def take_test(code, token):
         opts = order["o"].get(str(n)) or range(len(q["options"]))
         questions.append({"n": n, "q": q["q"], "kind": q["kind"], "options": [q["options"][i] for i in opts]})  # без ответов
     left = max(0, int(a["started_at"] + t["minutes"] * 60 - time.time())) if t["minutes"] else None
-    return render_template("take.html", t=t, step="done" if a["finished_at"] else "test", questions=questions,
-                           closed=not t["open"], left=left)
+    return render_template("take.html", t=t, step="done" if a["finished_at"] else "test", questions=questions[a["step"]:],
+                           done_n=a["step"], total_n=len(questions), closed=not t["open"], left=left)
+
+
+def attempt_order(t, a):
+    every = json.loads(t["questions"])
+    return every, (json.loads(a["orders"] or "{}") or {"q": list(range(len(every)))})["q"]
+
+
+@app.post("/t/<code>/<token>/next")
+def take_next(code, token):
+    """Ответ на текущий вопрос сохраняется сразу: после выхода или перезагрузки ученик продолжит с того же места."""
+    t = open_test(code)
+    a = attempt_of(t, token)
+    every, order = attempt_order(t, a)
+    d = request.get_json(silent=True) or {}
+    if a["finished_at"] or a["step"] >= len(order) or d.get("n") != order[a["step"]]:
+        return {"ok": False}, 409  # назад и через вопрос нельзя
+    answers = (json.loads(a["answers"] or "[]") + [""] * len(every))[:len(every)]
+    answers[d["n"]] = str(d.get("value") or "")[:3000]
+    run("UPDATE attempts SET answers=?, step=step+1 WHERE id=? AND step=?", json.dumps(answers, ensure_ascii=False),
+        a["id"], a["step"])
+    return {"ok": True}
 
 
 @app.post("/t/<code>/<token>/away")
@@ -2940,8 +2962,10 @@ def take_finish(code, token):
     t = open_test(code)
     a = attempt_of(t, token)
     if not a["finished_at"]:
-        questions = json.loads(t["questions"])
-        answers = [str(request.form.get(f"a{i}") or "")[:3000] for i in range(len(questions))]
+        questions, order = attempt_order(t, a)
+        saved = (json.loads(a["answers"] or "[]") + [""] * len(questions))[:len(questions)]
+        passed = set(order[:a["step"]])  # пройденные вопросы уже сохранены, форма их не меняет
+        answers = [saved[i] if i in passed else str(request.form.get(f"a{i}") or "")[:3000] for i in range(len(questions))]
         score, total, _marks = score_test(questions, answers)
         now = time.time()
         run("UPDATE attempts SET answers=?, score=?, total=?, finished_at=?, away_seconds=away_seconds+?, away_since=NULL "
