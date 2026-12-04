@@ -126,17 +126,27 @@ class Doc(Paper):
 
     def _paragraphs(self):
         """Новый абзац: другая страница, другой кегль, увеличенный разрыв или отступ первой строки."""
-        out, current = [], []
+        out, current, sources = [], [], False
         for line in self.lines:
             previous = current[-1] if current else None
+            at_left = line["x"] <= self.left + 3
             # строки одного абзаца стоят вплотную: разрыв больше полуторного это уже новый абзац
             inside = max(self.gap, line["size"] * SINGLE * 1.5) * 1.2
-            split = previous is None or line["page"] != previous["page"] \
-                or line["size"] != previous["size"] or line["bold"] != previous["bold"] \
-                or previous["y"] - line["y"] > inside \
-                or (line["x"] > self.left + 3 and previous["x2"] > self.right - EDGE)
+            split = previous is None or line["size"] != previous["size"] or line["bold"] != previous["bold"]
+            hanging = not split and sources and current[0]["x"] <= self.left + 3
+            if hanging:
+                # список источников с висячим отступом: сдвинуты продолжения, новая запись снова у края,
+                # в том числе через разрыв страницы
+                # shortcut: запись в одну строку сольётся со следующей; править, если такие встретятся
+                split = at_left and previous["x"] > self.left + 3 or line["page"] == previous["page"] \
+                    and previous["y"] - line["y"] > inside
+            elif not split:
+                split = line["page"] != previous["page"] or previous["y"] - line["y"] > inside \
+                    or not at_left and previous["x2"] > self.right - EDGE
             if split and current:
                 out.append(self._paragraph(current))
+                if out[-1]["level"]:
+                    sources = out[-1]["text"].strip().lower().startswith(SOURCE_HEADS)
                 current = []
             current.append(line)
         if current:
@@ -280,6 +290,13 @@ if __name__ == "__main__":
     assert d.page_numbering() == "center", d.page_numbering()
     assert len(d.citations()) == 1 and d.sources() == ["Ivanov I. Energiya zdanii. 2021. https://err.ee/uurimus"], d.sources()
     assert d.cover()[0]["size"] == 20 and d.cover()[1]["size"] == 14
+    # список APA с висячим отступом: продолжения записи сдвинуты вправо, это не новые источники
+    hang, cont = left + 36, "y" * 70
+    d = read(pdf([[(200, 600, 20, True, "Tema")], [(left, 770, 16, True, "Kasutatud allikad"),
+                   (left, 740, 12, False, wide), (hang, 719.3, 12, False, cont), (hang, 698.6, 12, False, "doi a"),
+                   (left, 677.9, 12, False, "Kruger J. Korotkaya zapis."), (hang, 657.2, 12, False, "1999."),
+                   (left, 636.5, 12, False, wide), (hang, 615.8, 12, False, "doi b")]]))
+    assert [s[-5:] for s in d.sources()] == ["doi a", "1999.", "doi b"], d.sources()
     # номер на 1,9 см от низа (выше FOOTER): всё равно номер страницы, а не хвост последнего абзаца
     d = read(pdf([[(left, 700, 12, False, "tekst"), (left, 680, 12, False, "konec stranicy.")],
                   [(left, 700, 12, False, "tekst"), (273, 54, 12, False, "- 2 -")]]))
