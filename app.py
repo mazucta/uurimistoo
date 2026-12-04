@@ -243,6 +243,8 @@ CLI_TIMEOUT = 20 * 60
 # Сколько проверок и материалов идёт одновременно, остальные ждут: каждый Claude Code занимает сотни МБ памяти
 AI_SLOTS = threading.BoundedSemaphore(int(os.environ.get("AI_PARALLEL", 2)))
 SPEAK = {"et": "eesti keeles (по-эстонски)", "uk": "українською мовою (по-украински)"}  # язык ответа модели
+# объяснения учителю (отчёт, чат): при эстонском интерфейсе по-русски, материалы ученикам остаются по SPEAK
+EXPLAIN = {**SPEAK, "et": "по-русски"}
 AI_INTRO = """Ты помогаешь учителю проверить исследовательскую работу гимназиста 12 класса (uurimistöö). Работа и её список источников приложены.
 
 Отвечай только по тем разделам, которые перечислены ниже."""
@@ -1090,7 +1092,7 @@ def run_ai(pid):
                               (pid,)).fetchall()
         listing = "\n".join(f"{r['position']}. {r['label']}" for r in sources) or "список источников не найден"
         # язык ответа это язык учителя, а не язык работы: работа может быть на любом
-        speak = SPEAK.get(p["lang"], SPEAK["uk"])
+        speak = EXPLAIN.get(p["lang"], EXPLAIN["uk"])
         system = prompt + (
             f"\n\nВЕСЬ твой ответ пиши {speak}: summary, note, good, lost, strengths, signs и любые пояснения. "
             f"Работа ученика может быть написана на другом языке, это ничего не меняет: цитаты из неё приводи "
@@ -2240,7 +2242,7 @@ def material_chat(me):
              for t in turns[-30:]]
     if not used(f"chat:{me['id']}", 3600, CHAT_PER_HOUR):
         return {"error": translate("Слишком много сообщений, попробуйте позже", lang())}, 429
-    speak = SPEAK.get(lang(), SPEAK["uk"])
+    speak = EXPLAIN.get(lang(), EXPLAIN["uk"])
     try:
         a = ask_claude(f"{CHAT_SYSTEM}\n\nС учителем говори {speak}, topic и extra пиши на том же языке.",
                        "<диалог>\n" + "\n".join(lines) + "\n</диалог>", CHAT_SCHEMA, effort="low",  # ждать нельзя
