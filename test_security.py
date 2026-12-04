@@ -814,6 +814,10 @@ ok("SEC-01 демо не может загружать и удалять",
    and c.post("/api/materials/chat", headers=H, json={"messages": [{"role": "user", "text": "x"}]}).status_code == 403)
 ok("SEC-01 демо по-прежнему читает", c.get("/api/papers", headers=H).status_code == 200)
 
+# ответ Claude Code: объект JSON, а после него пояснение со скобками или второй объект
+ok("AI-01 лишний текст после JSON не роняет проверку",
+   A.first_json('Вот {ответ}: {"summary": "ок", "x": {"y": 1}} Примечание: {см. выше} {"z": 2}') == {"summary": "ок", "x": {"y": 1}})
+
 if failed:
     sys.exit("не прошло: " + ", ".join(failed))
 print("ok")

@@ -876,10 +876,20 @@ def ask_claude_cli(system, content, schema, blocks=(), model=SUBSCRIPTION_MODEL)
     if answer.get("is_error"):
         raise RuntimeError(f"claude: {str(answer.get('result'))[:300]}")
     text = answer.get("result") or ""
-    found = re.search(r"\{.*\}", text, re.S)
-    if not found:
-        raise RuntimeError(f"модель ответила не по схеме: {text[:200]}")
-    return json.loads(found[0])
+    return first_json(text)
+
+
+def first_json(text):
+    """Первый целый объект JSON в ответе: модель иногда пишет после него пояснение или второй объект."""
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            found, _end = decoder.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(found, dict):
+            return found
+    raise RuntimeError(f"модель ответила не по схеме: {text[:200]}")
 
 
 # Что учитель может приложить к разговору с помощником: картинки и PDF модель видит сама, из Word и текста
