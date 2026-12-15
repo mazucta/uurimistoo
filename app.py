@@ -67,6 +67,7 @@ CHAT_PER_HOUR = 120          # реплик помощнику на учител
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", 90))  # работы старше удаляются вместе с отчётом, 0: хранить без срока
 RESUMED = "↻"                # пометка задачи, которую уже один раз подняли после перезапуска
 INTERRUPTED = "задача дважды оборвалась на перезапуске сервера, запустите её заново"
+STALLED = "проверка прервалась, нажмите «Проверить заново»"
 AI_PER_HOUR = 20             # проверок и материалов на учителя в час: дороже этого не бывает нужно
 MAX_AI_CHARS = 120_000       # столько текста работы уходит в модель, остальное обрезается
 
@@ -1368,20 +1369,77 @@ def make_material(mid):
 
 
 def start_material(mid, teacher_id):
-    if run("UPDATE materials SET status='pending', note='' WHERE id=? AND status IS NOT 'pending'",
-           mid).rowcount == 0:
-        return True
+    if not claim(make_material, mid):
+        return True  # уже идёт, второй поток не нужен
+    run("UPDATE materials SET status='pending', note='' WHERE id=?", mid)
     if not used(f"ai:{teacher_id}", 3600, AI_PER_HOUR):
-        run("UPDATE materials SET status='error', note=? WHERE id=?",
-            "слишком много проверок за час, попробуйте позже", mid)
+        failed(make_material, mid, "слишком много проверок за час, попробуйте позже")
         return False
-    threading.Thread(target=queued, args=(make_material, mid), daemon=True).start()
+    launch(make_material, mid)
     return True
 
 
+# Какие задачи живы в этом процессе. Статус pending в базе сам по себе ничего не значит: поток мог умереть,
+# и тогда задачу можно запустить заново, а не ждать вечно.
+# shortcut: работает при одном воркере gunicorn; при нескольких нужен захват задачи в базе
+LIVE, LIVE_LOCK = set(), threading.Lock()
+JOB_STATUS = {"run_ai": ("papers", "ai_status", "ai_note"), "make_material": ("materials", "status", "note")}
+
+
+def claim(job, one):
+    """Записывает задачу как живую. False: она уже идёт."""
+    with LIVE_LOCK:
+        if (job.__name__, one) in LIVE:
+            return False
+        LIVE.add((job.__name__, one))
+        return True
+
+
+def running(job, one):
+    return (job.__name__, one) in LIVE
+
+
+def failed(job, one, note):
+    """Задача не пойдёт: статус ошибки и место в списке живых освобождается."""
+    table, status, text = JOB_STATUS[job.__name__]
+    try:  # своё соединение: зовут и из фонового потока, где нет контекста запроса
+        con = connect()
+        try:
+            con.execute(f"UPDATE {table} SET {status}='error', {text}=? WHERE id=?", (note[:300], one))
+            con.commit()
+        finally:
+            con.close()
+    finally:
+        LIVE.discard((job.__name__, one))
+
+
+def release_stale():
+    """pending без живого потока в этом процессе: задача умерла, показываем ошибку и даём запустить заново."""
+    for name, (table, status, text) in JOB_STATUS.items():
+        for (one,) in db().execute(f"SELECT id FROM {table} WHERE {status}='pending'").fetchall():
+            if (name, one) not in LIVE:
+                db().execute(f"UPDATE {table} SET {status}='error', {text}=? WHERE id=? AND {status}='pending'",
+                             (STALLED, one))
+                db().commit()
+
+
+def launch(job, one):
+    try:
+        threading.Thread(target=queued, args=(job, one), daemon=True).start()
+    except Exception as ex:
+        failed(job, one, ai_error_text(ex))
+        raise
+
+
 def queued(job, one):
-    with AI_SLOTS:
-        job(one)
+    try:
+        with AI_SLOTS:
+            job(one)
+    except Exception as ex:  # задача упала мимо своей обработки ошибок: иначе статус навсегда останется pending
+        app.logger.exception("Задача %s %s упала", job.__name__, one)
+        failed(job, one, ai_error_text(ex))
+    finally:
+        LIVE.discard((job.__name__, one))
 
 
 def resume_jobs():
@@ -1404,7 +1462,8 @@ def resume_jobs():
         purge_old(con)
     for target, ids in ((run_ai, papers), (make_material, materials)):
         for one in ids:
-            threading.Thread(target=queued, args=(target, one), daemon=True).start()
+            if claim(target, one):
+                launch(target, one)
     return len(papers) + len(materials)
 
 
@@ -1476,14 +1535,13 @@ def start_ai(pid, teacher_id, rules=None):
     if rules is not None and not wants_ai(rules):  # в профиле выключены все проверки с ИИ
         run("UPDATE papers SET ai_status=NULL, ai_note='' WHERE id=?", pid)
         return True
-    if run("UPDATE papers SET ai_status='pending', ai_note=NULL WHERE id=? AND ai_status IS NOT 'pending'",
-           pid).rowcount == 0:
+    if not claim(run_ai, pid):
         return True  # уже идёт, второй поток не нужен
+    run("UPDATE papers SET ai_status='pending', ai_note=NULL WHERE id=?", pid)
     if not used(f"ai:{teacher_id}", 3600, AI_PER_HOUR):
-        run("UPDATE papers SET ai_status='error', ai_note=? WHERE id=?",
-            "слишком много проверок за час, попробуйте позже", pid)
+        failed(run_ai, pid, "слишком много проверок за час, попробуйте позже")
         return False
-    threading.Thread(target=queued, args=(run_ai, pid), daemon=True).start()
+    launch(run_ai, pid)
     return True
 
 
@@ -1746,6 +1804,7 @@ def papers_home(me):
         _purged_at = time.time()
         purge_old(db())
         db().commit()
+    release_stale()
     papers = q("""SELECT id, student, title, filename, chars, ai_status, ai_note, uploaded_at, teacher,
           (SELECT COUNT(*) FROM findings f WHERE f.paper_id=p.id AND f.status='fail') AS failed,
           (SELECT COUNT(*) FROM findings f WHERE f.paper_id=p.id AND f.kind='photo' AND f.status='ai') AS ai_photos,
@@ -1804,7 +1863,8 @@ def own_paper(me, pid, with_file=False):
 
 @view("/papers/<int:pid>", "report.html")
 def report(me, pid):
-    p = own_paper(me, pid)  # открытие отчёта ничего не считает и не пишет: показываем сохранённое
+    release_stale()
+    p = own_paper(me, pid)  # открытие отчёта ничего не считает: показываем сохранённое
     used = profile_of(me["id"], p["profile_id"])
     marks = findings_of(pid, "rubric")
     praise = findings_of(pid, "praise")
@@ -1861,7 +1921,7 @@ def paper_status(me, pid):
 @view("/papers/<int:pid>/recheck", method="POST")
 def recheck(me, pid):
     p = own_paper(me, pid, with_file=True)
-    if p["ai_status"] == "pending":  # идущая проверка допишет результат к старому списку источников
+    if running(run_ai, pid):  # идущая проверка допишет результат к старому списку источников
         return done(f"/papers/{pid}")
     run("UPDATE papers SET lang=? WHERE id=?", lang(), pid)  # проверка пойдёт на языке, выбранном сейчас
     if p["data"]:
@@ -1875,7 +1935,7 @@ def recheck(me, pid):
 @view("/papers/<int:pid>/sources", method="POST")
 def save_sources(me, pid):
     """Учитель правит распознанный список источников. Пустой список возвращает найденный программой."""
-    if own_paper(me, pid)["ai_status"] == "pending":
+    if own_paper(me, pid) and running(run_ai, pid):
         return done(f"/papers/{pid}")
     lines = [s.strip()[:300] for s in str(body().get("sources") or "").splitlines() if s.strip()][:100]
     run("UPDATE papers SET sources_edit=? WHERE id=?", "\n".join(lines), pid)

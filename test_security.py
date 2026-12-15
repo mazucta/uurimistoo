@@ -79,6 +79,7 @@ con = A.connect()
 con.execute("DELETE FROM limits"); con.commit()
 for _ in range(A.AI_PER_HOUR + 3):
     con.execute("UPDATE papers SET ai_status='done'"); con.commit()
+    A.LIVE.clear()  # заглушка потока не завершается сама: задача как будто закончилась
     c.post(f"/api/papers/{pid}/recheck", headers=H, json={})
 note = con.execute("SELECT ai_note FROM papers WHERE id=?", (pid,)).fetchone()[0]
 ok("SEC-03 сверх квоты приходит понятный отказ", "слишком много" in (note or ""), repr(note))
@@ -817,6 +818,32 @@ ok("SEC-01 демо по-прежнему читает", c.get("/api/papers", he
 # ответ Claude Code: объект JSON, а после него пояснение со скобками или второй объект
 ok("AI-01 лишний текст после JSON не роняет проверку",
    A.first_json('Вот {ответ}: {"summary": "ок", "x": {"y": 1}} Примечание: {см. выше} {"z": 2}') == {"summary": "ок", "x": {"y": 1}})
+
+# зависшие проверки: задача упала мимо своей обработки ошибок, поток умер, а статус остался pending
+_pid = A.connect().execute("SELECT id FROM papers ORDER BY id LIMIT 1").fetchone()
+if _pid:
+    _pid = _pid[0]
+    def _boom(one):
+        raise sqlite3.OperationalError("database is locked")
+    _boom.__name__ = "run_ai"
+    A.LIVE.clear()
+    A.claim(_boom, _pid)
+    A.queued(_boom, _pid)
+    _row = A.connect().execute("SELECT ai_status, ai_note FROM papers WHERE id=?", (_pid,)).fetchone()
+    ok("JOB-01 упавшая задача становится ошибкой, а не вечным pending",
+       _row[0] == "error" and "locked" in _row[1] and not A.LIVE, _row)
+    _c = A.connect(); _c.execute("UPDATE papers SET ai_status='pending' WHERE id=?", (_pid,)); _c.commit(); _c.close()
+    c.get("/api/papers", headers=H)
+    _row = A.connect().execute("SELECT ai_status, ai_note FROM papers WHERE id=?", (_pid,)).fetchone()
+    ok("JOB-02 pending без живого потока освобождается при открытии списка", _row == ("error", A.STALLED), _row)
+    A.claim(A.run_ai, _pid)
+    _c = A.connect(); _c.execute("UPDATE papers SET ai_status='pending' WHERE id=?", (_pid,)); _c.commit(); _c.close()
+    c.get("/api/papers", headers=H)
+    ok("JOB-03 идущая проверка не трогается",
+       A.connect().execute("SELECT ai_status FROM papers WHERE id=?", (_pid,)).fetchone()[0] == "pending")
+    A.LIVE.clear()
+else:
+    ok("JOB-01 в тестовой базе есть работа", False)
 
 if failed:
     sys.exit("не прошло: " + ", ".join(failed))
