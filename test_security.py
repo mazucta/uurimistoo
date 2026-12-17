@@ -3,7 +3,7 @@
 Запуск: `.venv/bin/python test_security.py`. Работает на своей временной базе,
 внешних запросов не делает: потоки проверки подменяются заглушкой.
 """
-import os, sqlite3, sys, tempfile, time
+import os, sqlite3, sys, tempfile, threading, time
 
 DB = os.path.join(tempfile.mkdtemp(), "test.db")
 os.environ["DB"], os.environ["DEMO"] = DB, "0"
@@ -660,11 +660,13 @@ A.REGISTRATION = True
 import threading as _th
 _Th = _RealThread
 A.AI_SLOTS, _order, _gate = _th.BoundedSemaphore(1), [], _th.Event()
+_stub_thread, A.threading.Thread = A.threading.Thread, _RealThread  # сторожу очереди нужен настоящий Thread
 _t1 = _Th(target=A.queued, args=(lambda n: (_gate.wait(5), _order.append(n)), 1)); _t1.start()
 time.sleep(0.1)
 _t2 = _Th(target=A.queued, args=(_order.append, 2)); _t2.start()
 time.sleep(0.1); _waited = _order == []; _gate.set(); _t1.join(); _t2.join()
 ok("очередь: задачи по одной", _waited and _order == [1, 2], repr(_order))
+A.threading.Thread = _stub_thread
 A.AI_SLOTS = _th.BoundedSemaphore(2)
 
 # Входа по ссылке нет: адрес /k/ не открывает кабинет
@@ -819,6 +821,7 @@ ok("SEC-01 демо по-прежнему читает", c.get("/api/papers", he
 ok("AI-01 лишний текст после JSON не роняет проверку",
    A.first_json('Вот {ответ}: {"summary": "ок", "x": {"y": 1}} Примечание: {см. выше} {"z": 2}') == {"summary": "ок", "x": {"y": 1}})
 
+_stub_thread, A.threading.Thread = A.threading.Thread, _RealThread  # сторожу очереди нужен настоящий Thread
 # зависшие проверки: задача упала мимо своей обработки ошибок, поток умер, а статус остался pending
 _pid = A.connect().execute("SELECT id FROM papers ORDER BY id LIMIT 1").fetchone()
 if _pid:
@@ -842,8 +845,34 @@ if _pid:
     ok("JOB-03 идущая проверка не трогается",
        A.connect().execute("SELECT ai_status FROM papers WHERE id=?", (_pid,)).fetchone()[0] == "pending")
     A.LIVE.clear()
+    # зависшая задача: место в очереди держит вечно, все следующие ждут его
+    _gate, _limit = threading.Event(), A.JOB_LIMIT
+    def _hang(one):
+        _gate.wait(10)
+    _hang.__name__ = "run_ai"
+    A.JOB_LIMIT = 0.3
+    A.claim(_hang, _pid)
+    _errs, _hook = [], threading.excepthook
+    threading.excepthook = lambda a: _errs.append(a.exc_type)
+    _t = threading.Thread(target=A.queued, args=(_hang, _pid)); _t.start()
+    threading.Event().wait(1)  # time.sleep выше подменён пустышкой
+    _row = A.connect().execute("SELECT ai_status, ai_note FROM papers WHERE id=?", (_pid,)).fetchone()
+    _free = A.AI_SLOTS.acquire(timeout=1)
+    ok("JOB-04 зависшая задача через предел отдаёт место в очереди и становится ошибкой",
+       _free and _row == ("error", A.STALLED) and not A.LIVE, (_free, _row))
+    if _free:
+        A.AI_SLOTS.release()
+    _gate.set(); _t.join(); threading.excepthook = _hook
+    _n = 0
+    while A.AI_SLOTS.acquire(blocking=False):
+        _n += 1
+    for _ in range(_n):
+        A.AI_SLOTS.release()
+    ok("JOB-05 зависшая задача, очнувшись, не возвращает место второй раз", not _errs and _n == int(os.environ.get("AI_PARALLEL", 2)), (_errs, _n))
+    A.JOB_LIMIT = _limit
 else:
     ok("JOB-01 в тестовой базе есть работа", False)
+A.threading.Thread = _stub_thread
 
 if failed:
     sys.exit("не прошло: " + ", ".join(failed))

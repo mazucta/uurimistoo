@@ -4,7 +4,7 @@
 и числовые условия учителя. Что достаётся ИИ: существуют ли источники, подтверждают ли они то,
 что написано в работе рядом со ссылкой на них, и условия, которые нельзя посчитать.
 """
-import base64, hashlib, io, json, os, re, secrets, shutil, sqlite3, subprocess, sys, tempfile, threading, time
+import base64, faulthandler, hashlib, io, json, os, re, secrets, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.request
 from urllib.parse import urlencode, urlparse
 
@@ -1431,15 +1431,47 @@ def launch(job, one):
         raise
 
 
+JOB_LIMIT = CLI_TIMEOUT + 10 * 60  # дольше этого задача с местом в очереди не идёт: Claude Code сам обрывается за 20 минут
+ABANDONED = set()  # зависшие задачи, чьё место в очереди уже отдал сторож
+
+
+def abandon(job, one):
+    """Сторож: задача держит единственное место в очереди дольше любого законного времени, значит зависла.
+    Поток в Python не убить, поэтому стеки всех потоков идут в лог (видно, где встала), работа получает ошибку,
+    а место в очереди отдаётся следующим. Иначе одна зависшая проверка держит все остальные бесконечно."""
+    key = (job.__name__, one)
+    with LIVE_LOCK:
+        if key not in LIVE:  # успела закончиться сама
+            return
+        ABANDONED.add(key)
+        LIVE.discard(key)
+    app.logger.error("Задача %s %s идёт дольше %s с, место в очереди освобождено; стеки потоков:", *key, JOB_LIMIT)
+    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+    failed(job, one, STALLED)
+    AI_SLOTS.release()
+
+
 def queued(job, one):
-    try:
-        with AI_SLOTS:
-            job(one)
+    key = (job.__name__, one)
+    AI_SLOTS.acquire()
+    watch = None
+    try:  # всё после захвата места внутри try: иначе сбой здесь унёс бы место в очереди навсегда
+        watch = threading.Timer(JOB_LIMIT, abandon, (job, one))
+        watch.daemon = True
+        watch.start()
+        job(one)
     except Exception as ex:  # задача упала мимо своей обработки ошибок: иначе статус навсегда останется pending
-        app.logger.exception("Задача %s %s упала", job.__name__, one)
+        app.logger.exception("Задача %s %s упала", *key)
         failed(job, one, ai_error_text(ex))
     finally:
-        LIVE.discard((job.__name__, one))
+        if watch:
+            watch.cancel()
+        with LIVE_LOCK:
+            given_away = key in ABANDONED
+            ABANDONED.discard(key)
+            LIVE.discard(key)
+        if not given_away:  # место уже отдал сторож: второй release сломал бы счёт очереди
+            AI_SLOTS.release()
 
 
 def resume_jobs():
