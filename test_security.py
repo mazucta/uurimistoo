@@ -820,6 +820,9 @@ ok("SEC-01 демо по-прежнему читает", c.get("/api/papers", he
 # ответ Claude Code: объект JSON, а после него пояснение со скобками или второй объект
 ok("AI-01 лишний текст после JSON не роняет проверку",
    A.first_json('Вот {ответ}: {"summary": "ок", "x": {"y": 1}} Примечание: {см. выше} {"z": 2}') == {"summary": "ок", "x": {"y": 1}})
+_schema = {"properties": {"summary": {}, "rubric": {}}}
+ok("AI-02 пример до ответа не принимается за ответ",
+   A.first_json('Оценю так: {"criterion": 3}. Ответ: {"summary": "ок", "rubric": []}', _schema) == {"summary": "ок", "rubric": []})
 
 _stub_thread, A.threading.Thread = A.threading.Thread, _RealThread  # сторожу очереди нужен настоящий Thread
 # зависшие проверки: задача упала мимо своей обработки ошибок, поток умер, а статус остался pending

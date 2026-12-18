@@ -877,20 +877,25 @@ def ask_claude_cli(system, content, schema, blocks=(), model=SUBSCRIPTION_MODEL)
     if answer.get("is_error"):
         raise RuntimeError(f"claude: {str(answer.get('result'))[:300]}")
     text = answer.get("result") or ""
-    return first_json(text)
+    return first_json(text, schema)
 
 
-def first_json(text):
-    """Первый целый объект JSON в ответе: модель иногда пишет после него пояснение или второй объект."""
-    decoder = json.JSONDecoder()
+def first_json(text, schema=None):
+    """Объект JSON ответа среди текста: модель иногда пишет до него пример ({"criterion": 3}), после него пояснение
+    или второй объект. Берём тот, у которого больше всего полей из схемы ответа, при равенстве — первый."""
+    decoder, wanted, best, score = json.JSONDecoder(), set((schema or {}).get("properties") or ()), None, -1
     for m in re.finditer(r"\{", text):
         try:
             found, _end = decoder.raw_decode(text, m.start())
         except ValueError:
             continue
-        if isinstance(found, dict):
-            return found
-    raise RuntimeError(f"модель ответила не по схеме: {text[:200]}")
+        if isinstance(found, dict) and len(wanted & set(found)) > score:
+            best, score = found, len(wanted & set(found))
+            if not wanted or wanted <= set(found):
+                break
+    if best is None:
+        raise RuntimeError(f"модель ответила не по схеме: {text[:200]}")
+    return best
 
 
 # Что учитель может приложить к разговору с помощником: картинки и PDF модель видит сама, из Word и текста
@@ -1160,7 +1165,7 @@ def run_ai(pid):
                     (pid,))
         con.executemany("""INSERT INTO findings(paper_id,kind,position,ref,label,status,note,extra)
             VALUES(?,'rubric',?,?,?,?,?,?)""",
-            [(pid, n, n, name, str(min(5, max(1, int(scores[n]["score"])))) if n in scores else "",
+            [(pid, n, n, name, str(min(5, max(1, int(scores[n]["score"])))) if str(scores.get(n, {}).get("score", "")).isdigit() else "",
               ((scores[n].get("good") if n in scores else "") or "")[:400],
               ((scores[n].get("lost") if n in scores else "") or "")[:400]) for n, name, _what in rubric.CRITERIA])
         con.execute("DELETE FROM findings WHERE paper_id=? AND kind='praise'", (pid,))
