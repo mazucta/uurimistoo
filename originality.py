@@ -187,7 +187,11 @@ BOT = re.compile("|".join([
 ]), re.I | re.U)
 MARKDOWN = re.compile(r"\*\*[^*\n]{2,80}\*\*|^#{2,4} \S|^```", re.M)
 PLACEHOLDER = re.compile(r"\[(?:вставьте|вставте|укажите|вкажіть|ваше|ваш|ваша|your|insert|sisesta|lisa)[^\]]{0,60}\]", re.I | re.U)
-INVISIBLE = re.compile("[​‌‍⁠﻿]")
+# символы, которых при наборе с клавиатуры не бывает: нулевой ширины, узкий неразрывный пробел (его ставят
+# чат-боты), метки направления, невидимые математические знаки, селекторы вариантов и теги Юникода (ими прячут
+# целый невидимый текст). Обычный неразрывный пробел и мягкий перенос не берём: их сам ставит Word.
+INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202f\u2060-\u2064\u180e\ufeff\ufe00-\ufe0f"
+                       "\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
 MIXED = re.compile(r"\b(?=[^\W\d_]*[а-яіїєґё])(?=[^\W\d_]*[a-z])[^\W\d_]{4,}\b", re.I | re.U)
 
 
@@ -199,9 +203,15 @@ def ai_signs(text):
                            (MARKDOWN, "Остатки разметки чат-бота (**, ###, ```)")):
         for m in list(pattern.finditer(text))[:3]:
             out.append((label, text[max(0, m.start() - 40):m.end() + 40].replace("\n", " ").strip()))
-    hidden = INVISIBLE.findall(text)
+    hidden = list(INVISIBLE.finditer(text))
     if hidden:
-        out.append(("Невидимые символы в тексте", f"{len(hidden)}"))
+        kinds = {}
+        for m in hidden:
+            kinds[m.group(0)] = kinds.get(m.group(0), 0) + 1
+        first = hidden[0].start()
+        shown = INVISIBLE.sub(lambda m: f"⟨U+{ord(m.group(0)):04X}⟩", text[max(0, first - 40):first + 40])
+        out.append(("Невидимые символы в тексте", ", ".join(f"U+{ord(c):04X} × {n}" for c, n in kinds.items())
+                    + ": «" + shown.replace("\n", " ").strip() + "»"))
     mixed = [m.group(0) for m in MIXED.finditer(text)]
     if len(mixed) >= 3:  # одно-два слова бывают опечаткой раскладки, много — уже подмена букв
         out.append(("Слова из смеси кириллицы и латиницы: так прячут текст от проверки на совпадения", ", ".join(mixed[:6])))
@@ -263,4 +273,7 @@ if __name__ == "__main__":
     assert "Фраза чат-бота" in labels and any("разметки" in x for x in labels) and any("заготовка" in x for x in labels), labels
     assert "Невидимые символы в тексте" in labels and any("кириллицы" in x for x in labels), labels
     assert ai_signs("Обычный текст ученика без странностей, с одним словом Elering.") == []
+    got = dict(ai_signs("Обычный\u202fтекст ученика\u200b и спрятанное\U000e0068\U000e0069 слово."))["Невидимые символы в тексте"]
+    assert "U+202F × 1" in got and "U+200B × 1" in got and "U+E0068 × 1" in got and "Обычный⟨U+202F⟩текст" in got, got
+    assert ai_signs("Слово\u00a0с неразрывным пробелом и мяг\u00adким переносом из Word.") == []
     print("ok")
