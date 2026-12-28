@@ -40,7 +40,7 @@
   const kinds = [{% for key, name in kinds %}{{ _(name)|tojson }}{{ ',' if not loop.last }}{% endfor %}]
   const thinking = {{ _('Помощник думает…')|tojson }}, broken = {{ _('Не получилось')|tojson }}
   const fileBox = $('chatFiles'), picker = $('chatFile')
-  const uploadFail = {{ _('Можно приложить картинку, Word или текст до 10 МБ и PDF до 100 МБ')|tojson }}
+  const uploadFail = {{ _('Можно приложить картинку, Word или текст до 10 МБ и PDF до 25 МБ')|tojson }}
   const t = {pages: {{ _('Страницы')|tojson }}, example: {{ _('например 12-15, 20')|tojson }}, cut: {{ _('Обрезать')|tojson }},
     pp: {{ _('стр.')|tojson }}, hint: {{ _('Номера страниц файла, как в просмотре PDF, а не напечатанные в учебнике')|tojson }},
     starts: {{ _('начинается так')|tojson }}, tooBig: {{ _('В файле больше 50 страниц: укажите, какие нужны')|tojson }}}

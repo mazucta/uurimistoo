@@ -9,6 +9,7 @@ services:
     buildCommand: pip install -r requirements.txt && node --version && npm install --prefix .cli @anthropic-ai/claude-code@2.1.306
     startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
     healthCheckPath: /login
+    autoDeployTrigger: checksPass   # выкладывать, только если на GitHub прошли все проверки
     disk:
       name: data
       mountPath: /data
@@ -30,6 +31,12 @@ services:
         value: /opt/render/project/src/.cli/node_modules/.bin/claude
       - key: CLAUDE_CODE_OAUTH_TOKEN
         sync: false          # токен подписки: claude setup-token на своём компьютере; пусто — Claude Code не используется
+      - key: SUBSCRIPTION_LOGINS
+        sync: false          # логины через запятую, кому можно проверять по подписке; остальным нужен ANTHROPIC_API_KEY
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false          # сообщения владельцу о сбоях ИИ: токен бота и номер чата; пусто — сообщений нет
+      - key: TELEGRAM_CHAT_ID
+        sync: false
       - key: ANTHROPIC_API_KEY
         sync: false          # значение вводится в панели Render при создании, в репозитории его нет
       # Canva: ключи интеграции из Canva Developer Portal задаются в панели Render, здесь только адрес возврата

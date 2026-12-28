@@ -6,7 +6,7 @@
   --radius: 14px;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 Onest, system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
 a { color: var(--blue); text-decoration: none; }
 a:hover { text-decoration: underline; }
 h1, h2, h3 { margin: 0; line-height: 1.2; letter-spacing: -.01em; }
@@ -86,7 +86,7 @@ input[type=color] { padding: 3px; width: 42px; height: 40px; flex: none; cursor:
 .form-row { display: flex; gap: 12px; }
 .grow { flex: 1; }
 .error { background: var(--bad-bg); color: var(--bad); padding: 10px 12px; border-radius: 10px; font-size: 14px; }
-kbd { display: inline-grid; place-items: center; min-width: 22px; height: 22px; font: 600 12px/1 Onest, system-ui, sans-serif; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; background: var(--card); color: var(--muted); }
+kbd { display: inline-grid; place-items: center; min-width: 22px; height: 22px; font: 600 12px/1 system-ui, sans-serif; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; background: var(--card); color: var(--muted); }
 .flag { color: var(--red); font-weight: 600; }
 
 /* таблицы */
@@ -183,7 +183,7 @@ kbd { display: inline-grid; place-items: center; min-width: 22px; height: 22px; 
 .banner.ok { background: var(--ok-bg); color: var(--ok); }
 .banner.danger { background: var(--bad-bg); color: var(--bad); }
 .grow { flex: 1; min-width: 0; }
-.title-input { font: 700 26px/1.2 Onest, system-ui, sans-serif; letter-spacing: -.01em; padding: 6px 10px; margin: -6px -10px 0; border: 1px solid transparent; background: none; }
+.title-input { font: 700 26px/1.2 system-ui, sans-serif; letter-spacing: -.01em; padding: 6px 10px; margin: -6px -10px 0; border: 1px solid transparent; background: none; }
 .title-input:hover:not(:disabled) { border-color: var(--line); background: var(--card); }
 .title-input:disabled { color: var(--ink); opacity: 1; }
 .outline { list-style: none; margin: 0 0 10px; padding: 0; font-size: 14px; }

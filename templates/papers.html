@@ -5,19 +5,19 @@
   <div><h1>{{ _('Проверки работ') }}</h1><p class="muted">{{ _('Загрузите работу в формате .docx или .pdf и получите отчёт: оформление, условия и источники.') }}</p></div>
 </div>
 
-{% if error %}<div class="banner danger">{{ error }}</div>{% endif %}
+{% if error %}<div class="banner danger">{{ _(error) }}</div>{% endif %}
 
 <section class="card">
   <div class="card-head"><h2>{{ _('Новая проверка') }}</h2>
     <a class="btn small" href="/papers?profile={{ profile.id if profile else '' }}#profile">⚙ {{ _('Условия и настройки проверки') }}</a></div>
   <form class="upload" method="post" action="/papers" enctype="multipart/form-data">
-    <label class="field file"><span><i class="step">1</i>{{ _('Файл работы, .docx или .pdf') }}</span>
-      <input type="file" name="file" accept=".docx,.pdf" required></label>
+    <label class="field file"><span><i class="step">1</i>{{ _('Файл работы, .docx или .pdf; можно выбрать сразу весь класс') }}</span>
+      <input type="file" name="file" accept=".docx,.pdf" multiple required></label>
     <label class="field"><span><i class="step">2</i>{{ _('Профиль проверки') }}</span>
       <select name="profile">
         {% for pr in profiles %}<option value="{{ pr.id }}" {{ 'selected' if profile and pr.id == profile.id }}>{{ _(pr.name) }}</option>{% endfor %}
       </select></label>
-    <label class="field"><span><i class="step">3</i>{{ _('Чья работа, для себя') }}</span>
+    <label class="field"><span><i class="step">3</i>{{ _('Чья работа, для себя; у нескольких файлов — из названия файла') }}</span>
       <input name="student" value="{{ form.student if form }}"></label>
     <button class="btn primary big">{{ _('Проверить') }}</button>
   </form>
@@ -29,7 +29,8 @@
 </section>
 
 <section class="card">
-  <div class="card-head"><h2>{{ _('Проверенные работы') }}</h2></div>
+  <div class="card-head"><h2>{{ _('Проверенные работы') }}</h2>
+    {% if papers %}<a class="btn small" href="/papers/results">{{ _('Скачать результаты (Excel)') }}</a>{% endif %}</div>
   <div class="scroll"><table class="t">
     <thead><tr>
       <th>{{ _('Работа') }}</th><th>{{ _('Объём') }}</th><th class="num">{{ _('Баллы') }}</th><th class="num">{{ _('Нарушений') }}</th>
@@ -45,7 +46,7 @@
         <td class="num">{% if p.failed %}<span class="flag">{{ p.failed }}</span> <span class="muted small">{{ _('из') }} {{ p.checks }}</span>{% else %}—{% endif %}</td>
         <td class="num">{{ p.claims or '—' }}{% if p.ai_photos %} <span class="flag">{{ _('фото ИИ') }} {{ p.ai_photos }}</span>{% endif %}</td>
         <td>
-          {% if p.ai_status == 'pending' %}<span class="badge warn">{{ _('идёт') }}</span>
+          {% if p.ai_status == 'pending' %}<span class="badge warn">{% if p.ahead %}{{ _('в очереди, впереди') }}: {{ p.ahead }}{% else %}{{ _('идёт') }}{% endif %}</span>
           {% elif p.ai_status == 'error' %}<span class="badge danger">{{ _('ошибка') }}</span>
           {% elif p.ai_status == 'done' %}<span class="badge ok">{{ _('готово') }}</span>
           {% else %}<span class="badge">—</span>{% endif %}
@@ -103,7 +104,7 @@
 
   {% if owner %}
   <h3 class="sub-head">{{ _('Резервная копия') }}
-    <span class="muted small">{{ _('сервер сам делает копию базы раз в сутки и хранит последние семь. Скачайте копию и сохраните отдельно: она зашифрована, прочитать её можно только с ключом DATA_KEY') }}</span></h3>
+    <span class="muted small">{{ _('сервер сам делает копию базы раз в сутки и хранит последние три. Скачайте копию и сохраните отдельно: она зашифрована, прочитать её можно только с ключом DATA_KEY') }}</span></h3>
   <div class="profiles"><a class="btn small" href="/backup">{{ _('Скачать копию базы') }}</a></div>
   {% endif %}
 

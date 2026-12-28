@@ -3,6 +3,7 @@
 {% block head %}{% if p.ai_status == 'pending' %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
 {% block main %}
 <nav class="crumbs"><a href="/papers">{{ _('Проверки работ') }}</a> / {{ p.filename }}</nav>
+{% if limited %}<div class="banner danger">{{ _('слишком много проверок за час, попробуйте позже') }}</div>{% endif %}
 {% if stale %}
 <div class="banner warn">{{ _('Правила профиля изменились после проверки. Нажмите «Проверить заново», чтобы отчёт совпал с ними.') }}</div>
 {% endif %}
@@ -11,6 +12,7 @@
     <p class="muted">{% if p.student %}{{ p.student }} · {% endif %}{{ p.chars }} {{ _('знаков') }} · {{ p.uploaded_at|dt }}{% if profile %} · {{ _(profile) }}{% endif %}</p></div>
   <div class="row-meta">
     <a class="btn" href="/papers/{{ p.id }}/file">{{ _('Скачать отчёт') }}</a>
+    <a class="btn" href="/papers/{{ p.id }}/file?for=student" title="{{ _('что исправить: без баллов, вывода об авторстве и совпадений') }}">{{ _('Отчёт для ученика') }}</a>
     <button type="button" class="btn" onclick="print()">{{ _('Печать или PDF') }}</button>
     {% if p.ai_status != 'pending' %}<form method="post" action="/papers/{{ p.id }}/recheck"><button class="btn">{{ _('Проверить заново') }}</button></form>{% endif %}
     <form method="post" action="/papers/{{ p.id }}/delete" onsubmit="return confirm('{{ _('Удалить проверку вместе с файлом?') }}')"><button class="btn-link danger">{{ _('Удалить') }}</button></form>
@@ -150,8 +152,8 @@
     <a class="small" href="/papers/{{ p.id }}/sent">{{ _('Что уходит в модель') }}</a>
     {% if p.ai_status == 'pending' %}<span class="badge warn">{{ _('идёт проверка') }}</span>{% endif %}</div>
   {% if p.ai_status == 'done' %}<p class="pre">{{ p.ai_note }}</p>
-  {% elif p.ai_status == 'error' %}<p class="error">{{ _('Проверка не удалась') }}{% if p.ai_note %}: {{ _(p.ai_note) }}{% else %}. {{ _('Нажмите «Проверить заново».') }}{% endif %}</p>
-  {% elif p.ai_status == 'pending' %}<p class="muted">{{ _('Модель открывает источники и сверяет их с работой. Страница обновится сама.') }}</p>
+  {% elif p.ai_status == 'error' %}<p class="error">{{ _('Проверка не удалась') }}{% if p.ai_note %}: {{ _(p.ai_note) }}{% else %}. {{ _('Нажмите «Проверить заново».') }}{% endif %}{% if score is not none %} {{ _('Баллы и замечания на этой странице — от прошлой проверки.') }}{% endif %}</p>
+  {% elif p.ai_status == 'pending' %}<p class="muted">{% if ahead %}{{ _('Работа ждёт своей очереди. Проверок впереди') }}: {{ ahead }}.{% else %}{{ _('Модель открывает источники и сверяет их с работой. Страница обновится сама.') }}{% endif %}</p>
   {% else %}<p class="muted">{{ _('Проверка ИИ не запускалась') }}</p>{% endif %}
 </section>
 

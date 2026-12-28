@@ -19,7 +19,7 @@
     {% for q in questions %}
     <fieldset class="card q-step" data-n="{{ q.n }}">
       <p class="muted small">{{ _('Вопрос %(i)s из %(n)s')|format(i=done_n + loop.index, n=total_n) }}</p>
-      <legend><b>{{ loop.index }}. {{ q.q }}</b></legend>
+      <legend><b>{{ done_n + loop.index }}. {{ q.q }}</b></legend>
       {% set n = q.n %}
       {% if q.kind == 'choice' and q.options %}
         {% for o in q.options %}<label class="choice"><input type="radio" name="a{{ n }}" value="{{ o }}"> {{ o }}</label>{% endfor %}
@@ -61,8 +61,9 @@
     next.addEventListener('click', async () => {  // ответ сразу на сервер: после выхода тест продолжится с этого места
       const n = Number(steps[at].dataset.n), field = document.getElementById('testForm').elements['a' + n]
       next.disabled = true
-      await fetch(location.pathname + '/next', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                  body: JSON.stringify({n, value: field ? field.value : ''})}).catch(() => {})
+      const r = await fetch(location.pathname + '/next', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                  body: JSON.stringify({n, value: field ? field.value : ''})}).catch(() => null)
+      if (r && r.status === 409) return location.reload()  // тест уже закрыт или ответ принят из другой вкладки
       next.disabled = false; at++; show()
     })
     if (steps.length) show()

@@ -80,9 +80,10 @@ con.execute("DELETE FROM limits"); con.commit()
 for _ in range(A.AI_PER_HOUR + 3):
     con.execute("UPDATE papers SET ai_status='done'"); con.commit()
     A.LIVE.clear()  # заглушка потока не завершается сама: задача как будто закончилась
-    c.post(f"/api/papers/{pid}/recheck", headers=H, json={})
-note = con.execute("SELECT ai_note FROM papers WHERE id=?", (pid,)).fetchone()[0]
-ok("SEC-03 сверх квоты приходит понятный отказ", "слишком много" in (note or ""), repr(note))
+    over = c.post(f"/api/papers/{pid}/recheck", headers=H, json={})
+state = con.execute("SELECT ai_status FROM papers WHERE id=?", (pid,)).fetchone()[0]
+ok("SEC-03 сверх квоты приходит понятный отказ, готовый отчёт не тронут", over.status_code == 429
+   and "слишком много" in over.json["error"] and state == "done", repr((over.status_code, state)))
 con.close()
 
 # Решение учителя: баллы зажимаются, чужая работа недоступна, вывод об авторстве только из трёх значений
@@ -271,7 +272,7 @@ ok("переделка: язык материала не меняется, пр�
 
 # Модели по задачам: разговор помощника на дешёвой модели, всё, что создаёт результат, на основной
 models = []
-A.ask_claude_cli = lambda system, content, schema, blocks=(), model=None: models.append(model) or {}
+A.ask_claude_cli = lambda system, content, schema, blocks=(), model=None, timeout=0: models.append(model) or {}
 A.AI_BACKEND = "cli"
 real_ask("s", "c", {}, light=True); real_ask("s", "c", {})
 A.ask_claude_cli, A.AI_BACKEND = real_cli, real_backend
@@ -637,12 +638,13 @@ ok("оплата: хозяин подпиской, другие ключом, б
 
 # Без регистрации: страницы нет, учитель из настроек заводится сам, пароль берётся из настроек
 A.REGISTRATION, A.TEACHER_LOGIN, A.TEACHER_NAME, A.TEACHER_PASSWORD = False, "lisa", "Ліза", "pervyi-parol"
+A.TEACHERS = _here = [["Т", "teach1", "korotkiy"], ["Ч", "teach9", "korotkiy"]]  # прочих ensure_teacher отключает
 A.ensure_teacher(); A.ensure_teacher()  # второй запуск не плодит учителя
 first = c.post("/api/login", json={"login": "lisa", "password": "pervyi-parol"}).status_code
 A.TEACHER_PASSWORD = "vtoroi-parol"; A.ensure_teacher()
 old = c.post("/api/login", json={"login": "lisa", "password": "pervyi-parol"}).status_code
 new = c.post("/api/login", json={"login": "lisa", "password": "vtoroi-parol"}).status_code
-A.TEACHERS = [["Kati", "Kati2", "kati-parol:x"], ["", "short", "1234"]]; A.ensure_teacher()
+A.TEACHERS = [["Kati", "Kati2", "kati-parol:x"], ["", "short", "1234"]] + _here; A.ensure_teacher()
 kati = c.post("/api/login", json={"login": "kati2", "password": "kati-parol:x"}).status_code
 con = A.connect()
 ok("учителя из TEACHERS заводятся, короткий пароль пропущен", kati == 200
@@ -876,6 +878,151 @@ if _pid:
 else:
     ok("JOB-01 в тестовой базе есть работа", False)
 A.threading.Thread = _stub_thread
+
+# ---- аудит от 28.12.2026 ----
+c = A.app.test_client()  # без cookie от входа выше
+con = A.connect()
+con.execute("UPDATE users SET readonly=0"); con.execute("DELETE FROM limits"); con.commit()
+A.LIVE.clear(); A.WAITING.clear()
+A.REGISTRATION = True
+
+def raised(f, *a, **k):
+    try:
+        f(*a, **k)
+    except Exception as ex:
+        return ex
+
+# обрыв ответа: кусок изнутри не принимается за ответ
+_cut = '{"summary": "ок", "sources": [{"source": 1, "status": "exists"}], "claims": [{"quote": "q'
+ok("AI-03 оборванный ответ — ошибка, а не пустой отчёт",
+   isinstance(raised(A.first_json, _cut, {"properties": {"summary": {}, "sources": {}}, "required": ["summary", "sources"]}), A.AiError))
+
+# Claude Code получает ровно два инструмента: без --tools режим --restricted отбирает WebFetch
+_seen, _run = [], A.subprocess.run
+A.subprocess.run = lambda cmd, **k: (_seen.append(cmd), type("R", (), {"returncode": 0, "stdout": '{"result": "{}"}', "stderr": ""}))[1]
+real_cli("s", "c", {}); A.subprocess.run = _run
+_i = _seen[0].index("--tools")
+ok("AI-04 открытие страниц источников включено", _seen[0][_i + 1:_i + 4] == ["WebFetch", "WebSearch", "--allowed-tools"], _seen[0])
+
+# ответ нужен сразу: второй одновременный запрос получает понятный отказ
+A.INSTANT.acquire()
+_acq, A.INSTANT = A.INSTANT, type("S", (), {"acquire": lambda self, timeout: False})()
+ok("AI-05 второй одновременный запрос к помощнику не запускается", isinstance(raised(A.ask_now, "s", "c", {}), A.AiError))
+A.INSTANT = _acq; A.INSTANT.release()
+
+# перепроверка: прошлый отчёт живёт, пока нет нового, и сбой посреди записи его не портит
+from docx import Document as _Doc
+def _docx(text="Текст роботи. " * 60):
+    d, b = _Doc(), _io.BytesIO()
+    d.add_heading("Вступ", 1); d.add_paragraph(text); d.add_heading("Список використаних джерел", 1); d.add_paragraph("Автор А. 2020. Назва.")
+    d.save(b); return b.getvalue()
+def _send(names, **k):
+    return c.post("/api/papers", headers=H, content_type="multipart/form-data",
+                  data={"profile": "1", **k, "file": [(_io.BytesIO(d), n) for n, d in names]})
+_lr = _send([("a.docx", _docx())], student="Марі"); _lp = _lr.json["id"]
+_reply = {"summary": "добре", "claims": [], "sources": [{"source": 1, "status": "exists", "supports": "yes", "note": "є"}],
+          "rubric": [{"criterion": 1, "score": 4, "good": "g", "lost": "l"}], "strengths": ["сильне"],
+          "sense": [{"quote": "q", "issue": "i", "fix": "f"}], "authorship": {"verdict": "ai", "note": "ПІДОЗРА", "signs": ["s"]},
+          "matches": [{"quote": "q", "url": "https://x.ee", "note": "n"}]}
+A.source_pdf.fetch = lambda url: None
+A.ask_claude = lambda *a, **k: _reply
+A.LIVE.clear(); A.run_ai(_lp)
+_look = lambda: sorted(tuple(r) for r in con.execute("SELECT kind, label, status, note FROM findings WHERE paper_id=? AND kind IN "
+                                                     "('source','rubric','praise','sense','match','sign')", (_lp,)))
+_good = _look()
+c.post(f"/api/papers/{_lp}/recheck", headers=H, json={})
+_during = _look()
+A.ask_claude = lambda *a, **k: {**_reply, "claims": [{"source": 1}]}  # нет quote: падает посреди записи
+A.LIVE.clear(); A.run_ai(_lp)
+_state = con.execute("SELECT ai_status FROM papers WHERE id=?", (_lp,)).fetchone()[0]
+ok("перепроверка: сбой ИИ не стирает прошлый отчёт", _good == _during == _look() and _state == "error"
+   and any(x[0] == "rubric" and x[2] == "4" for x in _good) and any(x[0] == "source" and x[2] == "exists" for x in _good), _state)
+A.ask_claude = lambda *a, **k: {"summary": "нове", "claims": [], "sources": []}
+A.LIVE.clear(); A.run_ai(_lp)
+ok("перепроверка: новый ответ заменяет прошлый целиком", not any(x[0] in ("sense", "praise", "match") or x[2] == "exists" for x in _look()), _look())
+
+# отчёт для ученика: без баллов, авторства, вывода модели
+A.ask_claude = lambda *a, **k: _reply
+A.LIVE.clear(); A.run_ai(_lp)
+_text = lambda q: "\n".join(p.text for p in _Doc(_io.BytesIO(c.get(f"/api/papers/{_lp}/file{q}", headers=H).data)).paragraphs)
+_full, _kid = _text(""), _text("?for=student")
+ok("отчёт для ученика: есть что исправить, нет баллов и подозрений", "ПІДОЗРА" in _full and "ПІДОЗРА" not in _kid
+   and "/ 40" in _full and "/ 40" not in _kid and "добре" not in _kid and "сильне" in _kid and "«q»" in _kid, _kid)
+
+# класс одним разом: имена из файлов, плохой файл не мешает остальным, места в очереди по порядку, таблица баллов
+A.LIVE.clear(); A.WAITING.clear()
+_many = _send([("Mari_Tamm.docx", _docx("один " * 90)), ("Jaan Kask.docx", _docx("два " * 90))], student="лишнє").json["ids"]
+_who = [con.execute("SELECT student FROM papers WHERE id=?", (i,)).fetchone()[0] for i in _many]
+ok("загрузка класса: имена из названий файлов, место в очереди", _who == ["Mari Tamm", "Jaan Kask"]
+   and [A.ahead(A.run_ai, i) for i in _many] == [0, 1], (_who, [A.ahead(A.run_ai, i) for i in _many]))
+_mix = _send([("ok.docx", _docx("три " * 90)), ("bad.exe", b"MZ")])
+ok("загрузка класса: плохой файл назван, хороший принят", _mix.status_code == 400 and "bad.exe" in _mix.json["error"]
+   and con.execute("SELECT COUNT(*) FROM papers WHERE teacher_id=1 AND chars>0").fetchone()[0] >= 4, _mix.json)
+_sheet = _zf.ZipFile(_io.BytesIO(c.get("/api/papers/results", headers=H).data)).read("xl/worksheets/sheet1.xml").decode()
+ok("таблица баллов: только свои работы", "Mari Tamm" in _sheet and "Чужа" not in _sheet)
+_pm, A.PDF_MAX = A.PDF_MAX, 100
+ok("слишком большой файл отклонён", _send([("a.docx", _docx())]).status_code == 400); A.PDF_MAX = _pm
+
+# файл без требований профиль не трогает
+A.ask_claude = lambda *a, **k: {"format": {}, "requirements": []}
+_n = con.execute("SELECT COUNT(*) FROM requirements WHERE profile_id=?", (prof,)).fetchone()[0]
+_r = doc_up(H, "меню їдальні".encode(), "menu.txt").status_code
+ok("профиль из файла: не тот файл не стирает условия", _r == 400 and _n > 0
+   and con.execute("SELECT COUNT(*) FROM requirements WHERE profile_id=?", (prof,)).fetchone()[0] == _n, (_r, _n))
+
+# тест: ушедший ученик сдаётся сам после времени; закрытие сдаёт за остальных, их ответы видны
+_qs = _json.dumps([{"q": f"q{i}", "kind": "short", "options": [], "answer": "b"} for i in range(2)])
+for _code, _min in (("gone1", 1), ("gone0", 0)):
+    con.execute("INSERT INTO tests(teacher_id,code,title,questions,minutes,created_at) VALUES(1,?,'T',?,?,1)", (_code, _qs, _min))
+con.commit()
+_res = {}
+for _code in ("gone1", "gone0"):
+    _k = A.app.test_client(); _u = _k.post("/t/" + _code, data={"student": "Зник"}).headers["Location"]
+    _tid = con.execute("SELECT id FROM tests WHERE code=?", (_code,)).fetchone()[0]
+    _o = _json.loads(con.execute("SELECT orders FROM attempts WHERE test_id=?", (_tid,)).fetchone()[0])["q"]
+    _k.post(_u + "/next", json={"n": _o[0], "value": "b"})
+    _legend = "<legend><b>2." in _k.get(_u).text
+    con.execute("UPDATE attempts SET started_at=started_at-3600 WHERE test_id=?", (_tid,)); con.commit()
+    _a = c.get(f"/api/tests/{_tid}", headers=H).json["attempts"][0]
+    if _code == "gone0":
+        _open = _a["finished_at"] is None
+        c.post(f"/api/tests/{_tid}/open", headers=H, json={}); _a = c.get(f"/api/tests/{_tid}", headers=H).json["attempts"][0]
+    _res[_code] = (_a["finished_at"] is not None, _a["score"], _a["late"] if _code == "gone1" else _open, _legend)
+ok("тест: незаконченная попытка сдаётся по времени или при закрытии, номер вопроса верный",
+   _res == {"gone1": (True, 1, False, True), "gone0": (True, 1, True, True)}, _res)
+
+# учителя из настроек: новый пароль выгоняет старые входы, убранный из списка не входит, возвращённый входит
+A.REGISTRATION, A.TEACHER_LOGIN, A.TEACHER_PASSWORD = False, "lisa", "vtoroi-parol"
+A.TEACHERS = [["Kati", "kati2", "kati-parol:x"]] + _here; A.ensure_teacher()
+_in = lambda l, p: c.post("/api/login", json={"login": l, "password": p})
+_lt = {"Authorization": "Bearer " + _in("lisa", "vtoroi-parol").json["token"]}
+_kt = {"Authorization": "Bearer " + _in("kati2", "kati-parol:x").json["token"]}
+A.TEACHER_PASSWORD, A.TEACHERS = "tretii-parol", A.TEACHERS[1:]; A.ensure_teacher()
+_out = [c.get("/api/papers", headers=h).status_code for h in (_lt, _kt)] + [_in("kati2", "kati-parol:x").status_code]
+A.TEACHERS = [["Kati", "kati2", "kati-parol:x"]] + A.TEACHERS; A.ensure_teacher()
+ok("учителя: смена пароля и удаление из списка закрывают вход", _out == [401, 401, 400]
+   and _in("kati2", "kati-parol:x").status_code == 200, _out)
+
+# подписка только для перечисленных
+A.shutil.which = lambda name: "/usr/local/bin/claude"; os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "test"
+_routes = (A.backend(owner), A.backend(guest))
+A.SUBSCRIPTION_LOGINS = set(); _routes += (A.backend(guest),)
+A.shutil.which = which; del os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+ok("оплата: без ключа подписка только у перечисленных, без списка — у всех", _routes == ("cli", "none", "cli"), _routes)
+
+# копия: сбой на середине не оставляет файла; оповещение без текста работы и не чаще раза в 10 минут
+_bd, _con = tempfile.mkdtemp(), A.connect
+A.connect = lambda: (_ for _ in ()).throw(sqlite3.OperationalError("disk full"))
+raised(A.backup, _bd); A.connect = _con
+ok("копия базы: недописанная не остаётся", os.listdir(_bd) == [], os.listdir(_bd))
+_sent, _open_ = [], A.urllib.request.urlopen
+A.urllib.request.urlopen = lambda url, **k: (_sent.append(k["data"].decode()), _io.BytesIO())[1]
+A.ALERT_TOKEN, A.ALERT_CHAT = "t", "1"
+A.alert("проверка № 1", RuntimeError("СЕКРЕТ")); A.alert("проверка № 2")
+A.urllib.request.urlopen, A.ALERT_TOKEN = _open_, ""
+ok("оповещение: одно, без содержимого", len(_sent) == 1 and "RuntimeError" in _sent[0] and A.urlencode({"x": "СЕКРЕТ"})[2:] not in _sent[0], _sent)
+ok("страница не обращается к Google", "google" not in c.get("/login").text + c.get("/login").headers["Content-Security-Policy"])
+con.close()
 
 if failed:
     sys.exit("не прошло: " + ", ".join(failed))

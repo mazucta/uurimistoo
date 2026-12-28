@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ t.title }}{% endblock %}
-{% block head %}{% if attempts|selectattr('finished_at', 'none')|list %}<meta http-equiv="refresh" content="15">{% endif %}{% endblock %}
+{% set running = attempts|selectattr('finished_at', 'none')|list|length %}
 {% block main %}
 <nav class="crumbs"><a href="/tests">{{ _('Тесты') }}</a> / {{ t.title }}</nav>
 <div class="page-head">
@@ -8,7 +8,7 @@
     <p class="muted">{{ questions|length }} {{ _('вопросов') }}{% if t.minutes %} · {{ t.minutes }} {{ _('мин.') }}{% endif %} · {{ t.created_at|dt }} · {{ _('открыт') if t.open else _('закрыт') }}</p></div>
   <div class="row-meta">
     {% if attempts %}<a class="btn" href="/tests/{{ t.id }}/results">{{ _('Скачать результаты (Excel)') }}</a>{% endif %}
-    <form method="post" action="/tests/{{ t.id }}/open"><button class="btn">{{ _('Закрыть тест') if t.open else _('Открыть тест') }}</button></form>
+    <form method="post" action="/tests/{{ t.id }}/open"{% if t.open and running %} onsubmit="return confirm('{{ _('Кто-то ещё пишет тест. Закрыть и сдать за них то, что уже сохранено?') }}')"{% endif %}><button class="btn">{{ _('Закрыть тест') if t.open else _('Открыть тест') }}</button></form>
     <form method="post" action="/tests/{{ t.id }}/delete" onsubmit="return confirm('{{ _('Удалить тест вместе с ответами учеников?') }}')"><button class="btn-link danger">{{ _('Удалить') }}</button></form>
   </div>
 </div>
@@ -63,4 +63,11 @@
   <p class="muted">{{ _('Пока никто не проходил тест.') }}</p>
   {% endif %}
 </section>
+{% if running %}<script>
+  // пока кто-то пишет, страница обновляется сама; если учитель на ней работает, ждём минуту покоя
+  let timer = setTimeout(() => location.reload(), 15000)
+  for (const kind of ['pointerdown', 'keydown', 'scroll']) addEventListener(kind, () => {
+    clearTimeout(timer); timer = setTimeout(() => location.reload(), 60000)
+  }, {passive: true})
+</script>{% endif %}
 {% endblock %}

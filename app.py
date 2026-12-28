@@ -25,6 +25,9 @@ if os.path.exists(_ENV):
         if _sep and _key.strip() and not _key.startswith("#") and _value.strip():
             os.environ.setdefault(_key.strip(), _value.strip().strip("\"'"))
 
+os.environ.setdefault("TZ", "Europe/Tallinn")  # сервер живёт по UTC, а учитель ждёт своё время
+time.tzset()
+
 DB_WAIT = 30  # секунд ждать, пока другой поток допишет в базу: по умолчанию 5, под нагрузкой не хватает
 DB = os.environ.get("DB") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.db")
 VAULT = vault.Vault(vault.load_key())  # работы учеников в базе зашифрованы, ключ не рядом с базой
@@ -43,7 +46,7 @@ app.json.ensure_ascii = False
 if os.environ.get("BEHIND_PROXY"):  # на Render схему и адрес клиента передаёт прокси
     from werkzeug.middleware.proxy_fix import ProxyFix
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
-app.config["MAX_CONTENT_LENGTH"] = 105 * 1024 * 1024  # учебник в PDF к помощнику бывает до 100 МБ
+app.config["MAX_CONTENT_LENGTH"] = 105 * 1024 * 1024  # весь запрос: работы целого класса; один файл не больше PDF_MAX
 REGISTRATION = os.environ.get("REGISTRATION", "on") != "off"  # off: страницы регистрации нет вовсе
 # Учитель, который заводится сам при каждом запуске: на free-плане база стирается, а вход должен оставаться.
 TEACHER_LOGIN = os.environ.get("TEACHER_LOGIN", "").strip().lower()
@@ -68,7 +71,7 @@ RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", 90))  # работы ст�
 RESUMED = "↻"                # пометка задачи, которую уже один раз подняли после перезапуска
 INTERRUPTED = "задача дважды оборвалась на перезапуске сервера, запустите её заново"
 STALLED = "проверка прервалась, нажмите «Проверить заново»"
-AI_PER_HOUR = 20             # проверок и материалов на учителя в час: дороже этого не бывает нужно
+AI_PER_HOUR = 40             # проверок и материалов на учителя в час: целый класс одним разом
 MAX_AI_CHARS = 120_000       # столько текста работы уходит в модель, остальное обрезается
 
 SCHEMA = """
@@ -675,8 +678,9 @@ def paper_title(doc):
     return (text[:120].rsplit(". ", 1)[0] if len(text) > 120 else text).strip()[:200]
 
 
-def store_findings(pid, kind, rows):
-    run("DELETE FROM findings WHERE paper_id=? AND kind=?", pid, kind)
+def store_findings(pid, kind, rows, keep_ai=False):
+    """keep_ai: находки модели (позиции от 100) остаются, их заменит сама модель, когда ответит."""
+    run("DELETE FROM findings WHERE paper_id=? AND kind=?" + (" AND position<100" if keep_ai else ""), pid, kind)
     db().executemany("INSERT INTO findings(paper_id,kind,position,ref,label,status,note,extra) VALUES(?,?,?,?,?,?,?,?)",
                      [(pid, kind, i, r.get("ref"), r["label"][:300], r["status"],
                        (r.get("note") or "")[:500], (r.get("extra") or "")[:500])
@@ -751,12 +755,17 @@ def check_paper(pid, doc, teacher_id, lang_, data=b"", filename="", profile=None
     run("UPDATE papers SET rules_hash=?, rules=? WHERE id=?", rules_hash(r),
         json.dumps({"rules": r, "requirements": reqs}, ensure_ascii=False), pid)
     store_findings(pid, "format", format_checks(doc, lang_, r) if r["do_format"] else [])
-    store_findings(pid, "req", check_requirements(doc, reqs) if r["do_req"] else [])
-    store_findings(pid, "source", [{"ref": i, "label": s, "status": "unclear", "note": ""}
+    # прошлые ответы модели живут до новых: перепроверка может сорваться, а готовый отчёт пропасть не должен
+    was = {(x["kind"], x["label"]): {k: x[k] for k in ("status", "note", "extra")}
+           for kind in ("req", "source") for x in findings_of(pid, kind) if kind == "source" or not x["auto"]}
+    store_findings(pid, "req", [x if x["auto"] else {**x, **was.get(("req", x["label"][:300]), {})}
+                                for x in check_requirements(doc, reqs)] if r["do_req"] else [])
+    store_findings(pid, "source", [{"ref": i, "label": s, "status": "unclear", "note": "", **was.get(("source", s[:300]), {})}
                                    for i, s in enumerate(doc.sources(), 1)] if r["do_sources"] else [])
     store_findings(pid, "photo", [{"label": p["name"], "status": p["status"], "note": p["note"]}
                                   for p in images.photos(data, filename)] if data and r["do_photos"] else [])
-    store_findings(pid, "sign", file_signs(doc, data, filename, lang_) if r["do_authorship"] else [])
+    store_findings(pid, "sign", file_signs(doc, data, filename, lang_) if r["do_authorship"] else [],
+                   keep_ai=r["do_authorship"])
     text, t = doc.text(), (lambda s: translate(s, lang_))
     store_findings(pid, "aisign", [{"label": t(what), "status": "fail", "note": where[:400]}
                                    for what, where in originality.ai_signs(text)] if r["do_authorship"] else [])
@@ -785,9 +794,11 @@ def check_paper(pid, doc, teacher_id, lang_, data=b"", filename="", profile=None
                        "extra": " … ".join(fresh)[:500]}]
     store_findings(pid, "match", before + [{"label": label[:300], "status": "local", "note": f"{round(share * 100)}%",
                                             "extra": " … ".join(pieces)[:500]} for label, share, pieces in others[:10]]
-                   if r["do_matches"] else [])
-    for kind in ("claim", "rubric", "sense", "lang"):
-        store_findings(pid, kind, [])
+                   if r["do_matches"] else [], keep_ai=r["do_matches"])
+    for kind, on in (("claim", "do_sources"), ("rubric", "do_rubric"), ("praise", "do_rubric"), ("sense", "do_sense"),
+                     ("lang", "do_language")):
+        if not r[on]:
+            store_findings(pid, kind, [])
 
 
 def findings_of(pid, kind):
@@ -804,13 +815,14 @@ def findings_of(pid, kind):
 def backend(teacher_id=None):
     """Чем платить за запрос этого учителя: хозяин идёт через подписку Claude Code, остальные через ключ API.
     Чего на компьютере нет, того и не выбираем: без Claude Code хозяин тоже идёт через ключ,
-    без ключа все идут через Claude Code. Нет ни того, ни другого: проверка ИИ выключена."""
+    без ключа все идут через Claude Code, но если SUBSCRIPTION_LOGINS задан — только перечисленные в нём.
+    Нет ни того, ни другого: проверка ИИ выключена."""
     if AI_BACKEND in ("api", "cli"):
         return AI_BACKEND
     has_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
     # на сервере Claude Code без токена подписки не войдёт: считаем, что его нет
     has_cli = bool(shutil.which(CLAUDE_CLI)) and (sys.platform == "darwin" or bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")))
-    if has_cli and (not has_key or is_owner(teacher_id)):
+    if has_cli and (is_owner(teacher_id) or not has_key and not (SUBSCRIPTION_LOGINS and teacher_id)):
         return "cli"
     return "api" if has_key else "none"
 
@@ -824,7 +836,27 @@ def is_owner(teacher_id):
     return bool(row) and row[0].lower() in SUBSCRIPTION_LOGINS
 
 
-def ask_claude(system, content, schema, tools=None, effort="high", teacher_id=None, files=(), light=False):
+class AiError(RuntimeError):
+    """Ошибка с готовым текстом для учителя."""
+
+
+# Запросы, ответа на которые ждёт открытая страница: мимо очереди проверок, но по одному. Каждый занимает
+# поток сайта (их четыре) и на сервере запускает ещё один Claude Code, а памяти там 512 МБ.
+INSTANT = threading.BoundedSemaphore(1)
+INSTANT_TIMEOUT = 3 * 60
+
+
+def ask_now(*args, **kwargs):
+    if not INSTANT.acquire(timeout=5):
+        raise AiError("ассистент занят другим запросом, повторите через минуту")
+    try:
+        return ask_claude(*args, timeout=INSTANT_TIMEOUT, **kwargs)
+    finally:
+        INSTANT.release()
+
+
+def ask_claude(system, content, schema, tools=None, effort="high", teacher_id=None, files=(), light=False,
+               timeout=CLI_TIMEOUT):
     """files: приложения учителя (скриншоты, PDF, тексты) — уходят в модель блоками перед текстом запроса."""
     route = backend(teacher_id)
     if route == "none":
@@ -832,8 +864,8 @@ def ask_claude(system, content, schema, tools=None, effort="high", teacher_id=No
     blocks = file_blocks(files)
     model = CHAT_MODEL if light else SUBSCRIPTION_MODEL if route == "cli" else AI_MODEL
     if route == "cli":
-        return ask_claude_cli(system, content, schema, blocks, model)
-    client = anthropic.Anthropic(timeout=CLI_TIMEOUT)  # модель подолгу ходит по источникам
+        return ask_claude_cli(system, content, schema, blocks, model, timeout)
+    client = anthropic.Anthropic(timeout=timeout)  # модель подолгу ходит по источникам
     messages = [{"role": "user", "content": blocks + [{"type": "text", "text": content}] if blocks else content}]
     # у Haiku 4.5 нет уровня усилия и серверной запасной модели: с ними API вернёт 400
     small = model.startswith("claude-haiku")
@@ -852,7 +884,7 @@ def ask_claude(system, content, schema, tools=None, effort="high", teacher_id=No
     return json.loads(next(b.text for b in r.content if b.type == "text"))
 
 
-def ask_claude_cli(system, content, schema, blocks=(), model=SUBSCRIPTION_MODEL):
+def ask_claude_cli(system, content, schema, blocks=(), model=SUBSCRIPTION_MODEL, timeout=CLI_TIMEOUT):
     """Тот же запрос через Claude Code: платит подписка хозяина компьютера, ключ API не нужен.
     Модель работает в пустой папке и без права трогать файлы: ей разрешены только web-инструменты.
     Приложения учителя идут не файлами на диске, а блоками сообщения (stream-json), как в API."""
@@ -865,8 +897,9 @@ def ask_claude_cli(system, content, schema, blocks=(), model=SUBSCRIPTION_MODEL)
     with tempfile.TemporaryDirectory() as work:
         r = subprocess.run(
             [CLAUDE_CLI, "--print", *stream, "--model", model, "--system-prompt", system,
-             "--restricted", "--strict-mcp-config", "--allowed-tools", "WebFetch", "WebSearch"],
-            input=message, capture_output=True, text=True, cwd=work, timeout=CLI_TIMEOUT)
+             "--restricted", "--strict-mcp-config",  # --restricted убирает WebFetch, пока его не назовёт --tools
+             "--tools", "WebFetch", "WebSearch", "--allowed-tools", "WebFetch", "WebSearch"],
+            input=message, capture_output=True, text=True, cwd=work, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"claude: {(r.stderr or r.stdout).strip()[-300:]}")
     if blocks:  # в stream-json ответ это строка с type=result среди событий разговора
@@ -895,13 +928,15 @@ def first_json(text, schema=None):
                 break
     if best is None:
         raise RuntimeError(f"модель ответила не по схеме: {text[:200]}")
+    if not set((schema or {}).get("required") or ()) <= set(best):  # ответ оборван: нашёлся только кусок изнутри него
+        raise AiError("ответ ИИ пришёл не целиком, попробуйте ещё раз")
     return best
 
 
 # Что учитель может приложить к разговору с помощником: картинки и PDF модель видит сама, из Word и текста
 # берём текст. Тип определяем по первым байтам файла, а не по имени.
 UPLOAD_MAX = 10 * 1024 * 1024
-PDF_MAX = 100 * 1024 * 1024   # учебник целиком: из него потом вырезаются нужные страницы
+PDF_MAX = 25 * 1024 * 1024    # больше нельзя: шифрование держит в памяти несколько копий файла, а у сервера 512 МБ
 PDF_SEND_PAGES = 50           # больше страниц в модель не отправляем: учитель сначала выбирает нужные
 
 
@@ -1136,6 +1171,10 @@ def run_ai(pid):
         if not same_row(con, "papers", pid, "uploaded_at", p["uploaded_at"]):
             return
 
+        # ответ есть: только теперь прошлые выводы модели уступают место новым
+        con.execute("UPDATE findings SET status='unclear', note='', extra='' WHERE paper_id=? AND kind='source'", (pid,))
+        con.executemany("UPDATE findings SET status='unclear', note='' WHERE paper_id=? AND kind='req' AND ref=?",
+                        [(pid, x["id"]) for x in wanted])
         by_position = {r["position"]: r["id"] for r in sources}
         supports = {"yes": "подтверждает работу", "partly": "подтверждает частично",
                     "no": "не подтверждает написанное", "unclear": "по источнику не понять"}
@@ -1196,7 +1235,10 @@ def run_ai(pid):
                     (result.get("summary", "")[:1000], author.get("verdict"), (author.get("note") or "")[:500], pid))
     except Exception as ex:  # фоновый поток: любая ошибка должна стать статусом, иначе проверка зависнет
         app.logger.exception("Проверка работы %s не удалась", pid)
+        con.rollback()  # наполовину записанный ответ не должен заменить прошлый отчёт
         con.execute("UPDATE papers SET ai_status='error', ai_note=? WHERE id=?", (ai_error_text(ex), pid))
+        con.commit()
+        alert(f"проверка работы № {pid} не удалась", ex)
     finally:
         con.commit()
         con.close()
@@ -1367,7 +1409,10 @@ def make_material(mid):
                     (json.dumps(result, ensure_ascii=False), m["content"] if m["revise"] else "", mid))
     except Exception as ex:  # фоновый поток: ошибка должна стать статусом, иначе материал зависнет
         app.logger.exception("Материал %s не получился", mid)
+        con.rollback()
         con.execute("UPDATE materials SET status='error', note=? WHERE id=?", (ai_error_text(ex), mid))
+        con.commit()
+        alert(f"материал № {mid} не получился", ex)
     finally:
         con.commit()
         con.close()
@@ -1388,6 +1433,7 @@ def start_material(mid, teacher_id):
 # и тогда задачу можно запустить заново, а не ждать вечно.
 # shortcut: работает при одном воркере gunicorn; при нескольких нужен захват задачи в базе
 LIVE, LIVE_LOCK = set(), threading.Lock()
+WAITING = []  # запущенные, но ещё не получившие место в очереди, по порядку
 JOB_STATUS = {"run_ai": ("papers", "ai_status", "ai_note"), "make_material": ("materials", "status", "note")}
 
 
@@ -1428,12 +1474,46 @@ def release_stale():
                 db().commit()
 
 
+def ahead(job, one):
+    """Сколько задач перед этой: ждущие раньше неё и те, что уже идут. 0 — она сама идёт."""
+    with LIVE_LOCK:
+        key = (job.__name__, one)
+        return len(LIVE) - len(WAITING) + WAITING.index(key) if key in WAITING else 0
+
+
+ALERT_TOKEN, ALERT_CHAT = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", "")
+ALERT_PAUSE = 10 * 60  # одна поломка роняет всю очередь: хватит одного сообщения
+_alerted_at = 0.0
+
+
+def alert(what, ex=None):
+    """Сообщение владельцу в Telegram о сбое ИИ. Без имён и текста работ: только номер и вид ошибки."""
+    global _alerted_at
+    if not (ALERT_TOKEN and ALERT_CHAT) or time.time() - _alerted_at < ALERT_PAUSE:
+        return
+    _alerted_at = time.time()
+    try:
+        urllib.request.urlopen(f"https://api.telegram.org/bot{ALERT_TOKEN}/sendMessage", timeout=10, data=urlencode(
+            {"chat_id": ALERT_CHAT, "text": f"uurimistöö: {what}" + (f" ({type(ex).__name__})" if ex else "")}).encode()).close()
+    except Exception as err:  # сам текст ошибки не пишем: в нём может быть адрес с токеном
+        app.logger.warning("Сообщение в Telegram не ушло: %s", type(err).__name__)
+
+
 def launch(job, one):
+    with LIVE_LOCK:
+        WAITING.append((job.__name__, one))
     try:
         threading.Thread(target=queued, args=(job, one), daemon=True).start()
     except Exception as ex:
+        started(job, one)
         failed(job, one, ai_error_text(ex))
         raise
+
+
+def started(job, one):
+    with LIVE_LOCK:
+        if (job.__name__, one) in WAITING:
+            WAITING.remove((job.__name__, one))
 
 
 JOB_LIMIT = CLI_TIMEOUT + 10 * 60  # дольше этого задача с местом в очереди не идёт: Claude Code сам обрывается за 20 минут
@@ -1454,11 +1534,13 @@ def abandon(job, one):
     faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
     failed(job, one, STALLED)
     AI_SLOTS.release()
+    alert(f"задача {key[0]} № {one} зависла, очередь пошла дальше")
 
 
 def queued(job, one):
     key = (job.__name__, one)
     AI_SLOTS.acquire()
+    started(job, one)
     watch = None
     try:  # всё после захвата места внутри try: иначе сбой здесь унёс бы место в очереди навсегда
         watch = threading.Timer(JOB_LIMIT, abandon, (job, one))
@@ -1468,6 +1550,7 @@ def queued(job, one):
     except Exception as ex:  # задача упала мимо своей обработки ошибок: иначе статус навсегда останется pending
         app.logger.exception("Задача %s %s упала", *key)
         failed(job, one, ai_error_text(ex))
+        alert(f"задача {key[0]} № {one} упала", ex)
     finally:
         if watch:
             watch.cancel()
@@ -1506,7 +1589,7 @@ def resume_jobs():
 
 _purged_at = 0.0
 BACKUP_DIR = os.environ.get("BACKUP_DIR") or os.path.join(os.path.dirname(DB), "backups")
-BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", 7))  # сколько суточных копий держать
+BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", 3))  # сколько суточных копий держать
 
 
 def backup(folder=None):
@@ -1514,13 +1597,18 @@ def backup(folder=None):
     folder = folder or BACKUP_DIR
     os.makedirs(folder, exist_ok=True)
     target = os.path.join(folder, time.strftime("backup-%Y%m%d-%H%M%S.db"))
-    dst = sqlite3.connect(target)
+    draft = target + ".tmp"  # недописанная (кончился диск) не должна сойти за готовую и вытеснить хорошие
+    dst = sqlite3.connect(draft)
     try:
         with connect() as src:
             src.backup(dst)
+        dst.close()
+        os.chmod(draft, 0o600)
+        os.replace(draft, target)
     finally:
         dst.close()
-    os.chmod(target, 0o600)
+        if os.path.exists(draft):
+            os.remove(draft)
     return target
 
 
@@ -1554,7 +1642,9 @@ def purge_old(con):
 
 def ai_error_text(ex):
     if isinstance(ex, subprocess.TimeoutExpired):
-        return "Claude Code не ответил за 20 минут"
+        return "Claude Code не ответил вовремя"
+    if isinstance(ex, AiError):
+        return str(ex)
     if isinstance(ex, (TypeError, anthropic.AuthenticationError)) and backend() == "cli":
         return "войдите в Claude Code командой claude или задайте ANTHROPIC_API_KEY"
     if isinstance(ex, TypeError) and "authentication" in str(ex):
@@ -1610,12 +1700,15 @@ def token_hash(value):
     return hashlib.sha256((value or "").encode()).hexdigest()
 
 
+def spent(key, window):
+    return q1("SELECT COUNT(*) AS n FROM limits WHERE key=? AND at > ?", key, time.time() - window)["n"]
+
+
 def used(key, window, limit):
     """Счётчик в базе: сколько раз ключ срабатывал за последние window секунд. Общий для всех воркеров."""
     now = time.time()
     run("DELETE FROM limits WHERE at < ?", now - max(window, 86400))
-    hits = q1("SELECT COUNT(*) AS n FROM limits WHERE key=? AND at > ?", key, now - window)["n"]
-    if hits >= limit:
+    if spent(key, window) >= limit:
         return False
     run("INSERT INTO limits(key, at) VALUES(?,?)", key, now)
     return True
@@ -1639,8 +1732,7 @@ def lang():
 # Скрипты только свои, рамки и чужие источники запрещены.
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-                               "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                               "font-src https://fonts.gstatic.com; img-src 'self' data: blob:; "
+                               "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
                                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -1804,6 +1896,14 @@ def ensure_teacher():
                 create_teacher(con, name.strip() or login, login, password, LANGS[0])
             elif not check_password_hash(row[1], password):
                 con.execute("UPDATE users SET pw_hash=? WHERE id=?", (generate_password_hash(password), row[0]))
+                con.execute("DELETE FROM sessions WHERE user_id=?", (row[0],))  # кто вошёл по старому паролю, выходит
+    listed = {x.strip().lower() for x in [TEACHER_LOGIN] + [t[1] for t in TEACHERS]} - {""}
+    if not REGISTRATION and listed:  # убранный из настроек больше не входит; его работы целы, вернут в список — войдёт
+        with connect() as con:
+            for uid, login in con.execute("SELECT id, login FROM users WHERE pw_hash<>'' AND readonly=0").fetchall():
+                if login not in listed:
+                    con.execute("UPDATE users SET pw_hash='' WHERE id=?", (uid,))
+                    con.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
 
 
 @app.post("/logout")
@@ -1853,7 +1953,7 @@ def papers_home(me):
         marks = [m for m in (row.pop("marks") or "").split(",") if m]
         row["score"] = rubric.total(marks) if marks else None
         mine = teacher_of(row).get("marks")
-        row["confirmed"] = bool(mine)
+        row["confirmed"], row["ahead"] = bool(mine), ahead(run_ai, row["id"])
         if mine:
             row["score"] = rubric.total([m["score"] for m in mine.values()])
         del row["teacher"]
@@ -1862,27 +1962,69 @@ def papers_home(me):
 
 @view("/papers", method="POST")
 def upload_paper(me):
-    f = request.files.get("file")
-    data = f.read() if f else b""
-    name = (f.filename or "").lower() if f else ""
+    files = [f for f in request.files.getlist("file") if f.filename][:CLASS_MAX]
     profile = profile_of(me["id"], as_int(body(), "profile"))
     spare = papers_page(me, profile and profile["id"])
-    if not data or not name.endswith((".docx", ".pdf")):
+    if not files:
         return fail("Нужен файл .docx или .pdf", "papers.html", **spare)
+    student, ids, errors = (body().get("student") or "").strip()[:100], [], []
+    for f in files:
+        # у класса поле имени одно на всех, поэтому имя берётся из названия файла: «Mari_Tamm.docx»
+        who = student if len(files) == 1 else re.sub(r"[_\s]+", " ", os.path.splitext(f.filename)[0]).strip()[:100]
+        pid, error = accept_paper(me, f, who, profile)
+        if error:
+            errors.append(error if len(files) == 1 else f"{f.filename[:80]}: {translate(error, lang())}")
+        else:
+            ids.append(pid)
+    if errors:
+        problem = "; ".join(errors) + (". " + translate("Остальные файлы приняты.", lang()) if ids else "")
+        return fail(problem, "papers.html", **spare)
+    return done(f"/papers/{ids[0]}" if len(ids) == 1 else "/papers", id=ids[0], ids=ids)
+
+
+CLASS_MAX = 40  # файлов за одну загрузку
+
+
+def accept_paper(me, f, student, profile):
+    """Одна работа: разобрать, сохранить, поставить в очередь к ИИ. Ответ: (номер, None) или (None, причина)."""
+    data, name = f.read(PDF_MAX + 1), f.filename.lower()
+    if not data or not name.endswith((".docx", ".pdf")):
+        return None, translate("Нужен файл .docx или .pdf", lang())
+    if len(data) > PDF_MAX:
+        return None, translate("Файл больше 25 МБ", lang())
     try:
         doc = read_file(data, name)
     except pdf_read.TooLong:
-        return fail("В PDF больше 300 страниц, такой файл не проверяется", "papers.html", **spare)
+        return None, translate("В PDF больше 300 страниц, такой файл не проверяется", lang())
     except Exception as ex:
         app.logger.warning("Файл не читается: %s", ex)
-        return fail("Файл не читается", "papers.html", **spare)
+        return None, translate("Файл не читается", lang())
     text = doc.text()
     pid = run("""INSERT INTO papers(teacher_id,student,title,filename,text,data,chars,lang,profile_id,uploaded_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?)""", me["id"], (body().get("student") or "").strip()[:100], paper_title(doc),
-        (f.filename or "")[:200], text, data, len(text), lang(), profile and profile["id"], time.time()).lastrowid
+        VALUES(?,?,?,?,?,?,?,?,?,?)""", me["id"], student, paper_title(doc),
+        f.filename[:200], text, data, len(text), lang(), profile and profile["id"], time.time()).lastrowid
     check_paper(pid, doc, me["id"], lang(), data, name, profile)
     start_ai(pid, me["id"], rules_of(profile))
-    return done(f"/papers/{pid}", id=pid)
+    return pid, None
+
+
+@view("/papers/results")
+def papers_results(me):
+    """Баллы всех работ одной таблицей Excel: балл учителя, а где его нет — предложенный моделью."""
+    tr = lambda text: translate(text, lang())
+    rows = [[tr("Ученик"), tr("Работа"), tr("Загружено"), tr("Баллы"), tr("Из"), tr("подтверждено")]
+            + [tr(name) for _n, name, _what in rubric.CRITERIA] + [tr("Нарушений")]]
+    for p in q("SELECT id, student, title, filename, teacher, uploaded_at FROM papers WHERE teacher_id=? ORDER BY uploaded_at", me["id"]):
+        ai = {x["position"]: x["status"] for x in q("SELECT position, status FROM findings WHERE paper_id=? AND kind='rubric'", p["id"])}
+        mine = teacher_of(p).get("marks") or {}
+        marks = [str((mine.get(str(n)) or {}).get("score") or ("" if mine else ai.get(n, ""))) for n, _name, _what in rubric.CRITERIA]
+        given = [m for m in marks if m]
+        failed_n = q1("SELECT COUNT(*) AS n FROM findings WHERE paper_id=? AND status='fail'", p["id"])["n"]
+        rows.append([p["student"], p["title"] or p["filename"], fmt_dt(p["uploaded_at"]),
+                     int(rubric.total(given)) if given else "", rubric.MAX_SCORE, "✓" if mine else ""]
+                    + [int(m) if m else "" for m in marks] + [failed_n])
+    return send_file(io.BytesIO(export.xlsx(rows)), as_attachment=True, download_name="uurimistood.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 def read_file(data, name):
@@ -1908,7 +2050,7 @@ def report(me, pid):
     teacher = teacher_of(p)
     for m in marks:  # рядом с баллом модели показываем балл учителя, если он уже решил
         m["teacher"] = (teacher.get("marks") or {}).get(str(m["position"]))
-    return {"p": p, "teacher": teacher,
+    return {"p": p, "teacher": teacher, "ahead": ahead(run_ai, pid), "limited": bool(request.args.get("limit")),
             "teacher_score": rubric.total([m["score"] for m in teacher["marks"].values()]) if teacher.get("marks") else None,
             "stale": p["rules_hash"] != rules_hash(rules_of(used)), "format": findings_of(pid, "format"), "reqs": findings_of(pid, "req"),
             "sources": findings_of(pid, "source"), "claims": findings_of(pid, "claim"),
@@ -1960,6 +2102,9 @@ def recheck(me, pid):
     p = own_paper(me, pid, with_file=True)
     if running(run_ai, pid):  # идущая проверка допишет результат к старому списку источников
         return done(f"/papers/{pid}")
+    if wants_ai(rules_of(profile_of(me["id"], p["profile_id"]))) and spent(f"ai:{me['id']}", 3600) >= AI_PER_HOUR:
+        # до любых изменений: готовый отчёт остаётся как был
+        return ({"error": "слишком много проверок за час, попробуйте позже"}, 429) if is_api() else redirect(f"/papers/{pid}?limit=1")
     run("UPDATE papers SET lang=? WHERE id=?", lang(), pid)  # проверка пойдёт на языке, выбранном сейчас
     if p["data"]:
         check_paper(pid, read_file(p["data"], p["filename"].lower()), me["id"], lang(),
@@ -2051,9 +2196,13 @@ def lessons_clear(me):
 
 @view("/papers/<int:pid>/file")
 def report_file(me, pid):
-    """Отчёт одним файлом .docx: то же, что на странице, чтобы приложить к работе или переслать."""
+    """Отчёт одним файлом .docx: то же, что на странице, чтобы приложить к работе или переслать.
+    ?for=student — для ученика: что исправить, без баллов, авторства, совпадений (там имена других) и вывода модели."""
     d = report(me, pid)
     p, c, tt = d["p"], d["checks"], d["teacher"]
+    student = request.args.get("for") == "student"
+    if student:
+        c = {**c, "do_rubric": 0, "do_authorship": 0, "do_matches": 0, "do_photos": 0}
     t = lambda text: translate(text, lang()) if text else ""
     sign = {"pass": "✓", "fail": "✗", "student": "✓", "camera": "✓", "ai": "✗"}
     row = lambda x: " ".join(filter(None, (sign.get(x["status"], "·"), t(x["label"]), x["note"] and f"— {x['note']}")))
@@ -2067,6 +2216,7 @@ def report_file(me, pid):
                          + (f" ({t('ИИ')}: {m['status']})" if mine and str(mine["score"]) != m["status"] else ""))
             lines += [x for x in (mine.get("note"), m["note"] and f"+ {m['note']}", m["extra"] and f"− {m['extra']}") if x]
         parts.append((t("Предварительная оценка"), lines))
+    if c["do_rubric"] or student:
         parts.append((t("Что стоит отметить"), [x["label"] for x in d["praise"]]))
     if c["do_authorship"]:
         lines = [f"{t('решение учителя')}: {t(VERDICTS[tt['verdict']])}", tt.get("verdict_note")] if tt.get("verdict") else []
@@ -2078,7 +2228,8 @@ def report_file(me, pid):
     if c["do_citations"]:
         parts.append((t("Цитирование"), [f"{x['label']}: «{x['note']}»" for x in d["cites"]]))
         parts.append((t("Оформление списка источников"), [f"{x['label']}: «{x['note']}»" for x in d["biblio"]]))
-    parts.append((t("Что говорит ИИ"), [p["ai_note"] if p["ai_status"] == "done" else ""]))
+    if not student:
+        parts.append((t("Что говорит ИИ"), [p["ai_note"] if p["ai_status"] == "done" else ""]))
     if c["do_format"]:
         parts.append((t("Оформление"), [row(x) for x in d["format"]]))
     if c["do_req"]:
@@ -2098,6 +2249,8 @@ def report_file(me, pid):
     about = " · ".join(filter(None, (p["student"], fmt_dt(p["uploaded_at"]), t(d["profile"]))))
     blob = export.report_docx(title, about, [(head, [x for x in lines if x]) for head, lines in parts])
     name = re.sub(r'[\\/:*?"<>|]+', " ", title).strip()[:80] or "report"
+    if student:
+        name += f" ({t('для ученика')})"
     return send_file(io.BytesIO(blob), as_attachment=True, download_name=f"{name}.docx",
                      mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
@@ -2225,19 +2378,21 @@ def import_profile(me, prid):
         return fail("Слишком много сообщений, попробуйте позже", "papers.html", **spare)
     speak = SPEAK.get(lang(), SPEAK["uk"])
     try:
-        found = ask_claude(IMPORT_SYSTEM + f"\n\nТексты условий пиши {speak}.", "Документ с требованиями приложен.",
-                           IMPORT_SCHEMA, effort="low", teacher_id=me["id"],
-                           files=[{"name": name[:100], "mime": mime, "data": data}])
+        found = ask_now(IMPORT_SYSTEM + f"\n\nТексты условий пиши {speak}.", "Документ с требованиями приложен.",
+                        IMPORT_SCHEMA, effort="low", teacher_id=me["id"],
+                        files=[{"name": name[:100], "mime": mime, "data": data}])
     except Exception as ex:
         app.logger.exception("Требования из файла не разобраны")
         return fail(translate(ai_error_text(ex), lang()), "papers.html", **spare)
     rules, reqs = imported_profile(found, rules_of(profile))
-    run("UPDATE profiles SET rules=? WHERE id=?", json.dumps(rules, ensure_ascii=False), prid)
-    run("DELETE FROM requirements WHERE teacher_id=? AND profile_id=?", me["id"], prid)
-    start = q1("SELECT COALESCE(MAX(position), 0) AS n FROM requirements WHERE teacher_id=?", me["id"])["n"]
-    db().executemany("INSERT INTO requirements(teacher_id,position,text,rule,value,profile_id) VALUES(?,?,?,?,?,?)",
-                     [(me["id"], start + i, text, rule, value, prid) for i, (text, rule, value) in enumerate(reqs, 1)])
-    db().commit()
+    if not reqs:  # скорее всего, не тот файл: прежние условия не трогаем
+        return fail("В файле не нашлось требований к работе, профиль не изменён", "papers.html", **spare)
+    with db():  # одной транзакцией: либо профиль заменён целиком, либо остался прежним
+        db().execute("UPDATE profiles SET rules=? WHERE id=?", (json.dumps(rules, ensure_ascii=False), prid))
+        db().execute("DELETE FROM requirements WHERE teacher_id=? AND profile_id=?", (me["id"], prid))
+        start = q1("SELECT COALESCE(MAX(position), 0) AS n FROM requirements WHERE teacher_id=?", me["id"])["n"]
+        db().executemany("INSERT INTO requirements(teacher_id,position,text,rule,value,profile_id) VALUES(?,?,?,?,?,?)",
+                         [(me["id"], start + i, text, rule, value, prid) for i, (text, rule, value) in enumerate(reqs, 1)])
     return done(f"/papers?profile={prid}&imported={len(reqs)}#profile", imported=len(reqs))
 
 
@@ -2351,9 +2506,9 @@ def material_chat(me):
         return {"error": translate("Слишком много сообщений, попробуйте позже", lang())}, 429
     speak = EXPLAIN.get(lang(), EXPLAIN["uk"])
     try:
-        a = ask_claude(f"{CHAT_SYSTEM}\n\nС учителем говори {speak}, topic и extra пиши на том же языке.",
-                       "<диалог>\n" + "\n".join(lines) + "\n</диалог>", CHAT_SCHEMA, effort="low",  # ждать нельзя
-                       teacher_id=me["id"], files=files, light=True)
+        a = ask_now(f"{CHAT_SYSTEM}\n\nС учителем говори {speak}, topic и extra пиши на том же языке.",
+                    "<диалог>\n" + "\n".join(lines) + "\n</диалог>", CHAT_SCHEMA, effort="low",  # ждать нельзя
+                    teacher_id=me["id"], files=files, light=True)
     except Exception as ex:
         app.logger.exception("Помощник не ответил")
         return {"error": translate(ai_error_text(ex), lang())}, 502
@@ -2367,7 +2522,7 @@ def material_chat(me):
 
 @view("/materials/files", method="POST")
 def upload_files(me):
-    """Приложения к разговору с помощником: скриншот, фото, Word или текст до 10 МБ, PDF (учебник) до 100 МБ."""
+    """Приложения к разговору с помощником: скриншот, фото, Word или текст до 10 МБ, PDF (учебник) до 25 МБ."""
     out = []
     for f in request.files.getlist("file")[:UPLOADS_PER_CHAT]:
         saved = save_upload(me, f)
@@ -2385,7 +2540,7 @@ def save_upload(me, f, material_id=None, max_pages=None, only_images=False):
         return {"error": translate("Картинкой может быть только изображение до 10 МБ", lang())}
     pages = pdf_pages(data) if mime == "application/pdf" else 0
     if not mime or len(data) > (PDF_MAX if mime == "application/pdf" else UPLOAD_MAX) or pages is None:
-        return {"error": translate("Можно приложить картинку, Word или текст до 10 МБ и PDF до 100 МБ", lang())}
+        return {"error": translate("Можно приложить картинку, Word или текст до 10 МБ и PDF до 25 МБ", lang())}
     if max_pages and pages > max_pages:
         return {"error": translate("В файле больше 50 страниц: укажите, какие нужны", lang())}
     if not used(f"upload:{me['id']}", 3600, 60):
@@ -2821,7 +2976,7 @@ app.template_filter("unquote")(__import__("urllib.parse").parse.unquote)  # ад
 # ссылку. Ученик входит по ссылке без аккаунта, пишет имя и отвечает. Учитель видит баллы, сколько раз и сколько
 # времени ученик был не на вкладке теста и сколько раз пытался копировать или вставлять.
 # ponytail: уход со вкладки и запрет копирования ловит браузер; второй телефон или фото экрана так не поймать.
-TEST_STARTS_PER_HOUR = 60  # учеников с одного адреса в час: в классе все сидят за одним школьным адресом
+TEST_STARTS_PER_HOUR = 200  # входов в один тест с одного адреса в час: вся школа сидит за одним адресом
 
 
 def test_questions(m):
@@ -2872,8 +3027,30 @@ def shuffled(questions):
     return {"q": order, "o": options}
 
 
+def finish_attempt(questions, a, answers, at):
+    score, total, _marks = score_test(questions, answers)
+    run("UPDATE attempts SET answers=?, score=?, total=?, finished_at=?, away_seconds=away_seconds+?, away_since=NULL "
+        "WHERE id=? AND finished_at IS NULL", json.dumps(answers, ensure_ascii=False), score, total, at,
+        max(0, at - a["away_since"]) if a["away_since"] else 0, a["id"])
+
+
+ATTEMPT_GRACE = 10 * 60  # столько после лимита ещё ждём опоздавшую сдачу: у ученика мог пропасть интернет
+
+
+def finish_unsent(t, everyone=False):
+    """Ученик ушёл и не нажал «Отправить»: сдаём то, что он успел сохранить, иначе учитель этого не увидит.
+    Само — когда вышло время теста; everyone — когда учитель закрыл тест."""
+    questions, now = json.loads(t["questions"]), time.time()
+    for a in q("SELECT * FROM attempts WHERE test_id=? AND finished_at IS NULL", t["id"]):
+        end = a["started_at"] + t["minutes"] * 60 if t["minutes"] else now
+        if everyone or t["minutes"] and now > end + ATTEMPT_GRACE:
+            answers = (json.loads(a["answers"] or "[]") + [""] * len(questions))[:len(questions)]
+            finish_attempt(questions, a, answers, min(end, now))
+
+
 def attempt_rows(t):
     """Попытки теста с итогом: автоматические отметки плюс отметки учителя."""
+    finish_unsent(t)
     questions, out = json.loads(t["questions"]), []
     for a in db().execute("SELECT * FROM attempts WHERE test_id=? ORDER BY started_at DESC", (t["id"],)):
         a = dict(a)
@@ -2968,7 +3145,10 @@ def test_qr(me, tid):
 
 @view("/tests/<int:tid>/open", method="POST")
 def test_toggle(me, tid):
-    run("UPDATE tests SET open=1-open WHERE id=?", own_test(me, tid)["id"])
+    t = own_test(me, tid)
+    run("UPDATE tests SET open=1-open WHERE id=?", tid)
+    if t["open"]:
+        finish_unsent(t, everyone=True)
     return done(f"/tests/{tid}")
 
 
@@ -3005,7 +3185,7 @@ def take_begin(code):
     name = " ".join(str(request.form.get("student") or "").split())[:80]
     if not t["open"] or not name:
         return render_template("take.html", t=t, step="name", closed=not t["open"]), 400
-    if not used(f"test:{request.remote_addr}", 3600, TEST_STARTS_PER_HOUR):
+    if not used(f"test:{t['id']}:{request.remote_addr}", 3600, TEST_STARTS_PER_HOUR):
         return translate("Слишком много попыток с этого адреса. Попробуйте через час", lang()), 429
     token = secrets.token_urlsafe(24)
     run("INSERT INTO attempts(test_id,token,student,started_at,orders) VALUES(?,?,?,?,?)", t["id"], token_hash(token),
@@ -3075,11 +3255,7 @@ def take_finish(code, token):
         saved = (json.loads(a["answers"] or "[]") + [""] * len(questions))[:len(questions)]
         passed = set(order[:a["step"]])  # пройденные вопросы уже сохранены, форма их не меняет
         answers = [saved[i] if i in passed else str(request.form.get(f"a{i}") or "")[:3000] for i in range(len(questions))]
-        score, total, _marks = score_test(questions, answers)
-        now = time.time()
-        run("UPDATE attempts SET answers=?, score=?, total=?, finished_at=?, away_seconds=away_seconds+?, away_since=NULL "
-            "WHERE id=?", json.dumps(answers, ensure_ascii=False), score, total, now,
-            now - a["away_since"] if a["away_since"] else 0, a["id"])
+        finish_attempt(questions, a, answers, time.time())
     return redirect(f"/t/{code}/{token}")
 
 
